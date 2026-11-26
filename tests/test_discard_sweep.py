@@ -4,6 +4,7 @@ own kind's rule says; a dry run writes nothing; an unruled kind is reported,
 never touched."""
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import os
 import sqlite3
@@ -185,6 +186,23 @@ def test_todays_discarded_set_is_empty():
     section); this is the fact the rest of this file's "does nothing today"
     behaviour rests on."""
     assert vectors.DISCARDED_SIGNAL_KINDS == frozenset()
+
+
+def test_thinned_kinds_are_kept_not_discarded():
+    """A thinned kind is still a kept kind — it belongs to `EMBEDDED_
+    SIGNAL_KINDS` or `KEPT_NOT_EMBEDDED_SIGNAL_KINDS` too — and never to
+    `DISCARDED_SIGNAL_KINDS`: thinning drops most of a kind's copies,
+    discarding drops all of them, and a kind cannot be both at once."""
+    kept = vectors.EMBEDDED_SIGNAL_KINDS | vectors.KEPT_NOT_EMBEDDED_SIGNAL_KINDS
+    assert set(vectors.THINNED_KINDS) <= kept
+    assert not (set(vectors.THINNED_KINDS) & vectors.DISCARDED_SIGNAL_KINDS)
+
+
+def test_todays_thinned_set_names_only_activity_outcomes():
+    """The decision's Thinned section (convivy/knowledge#1228) names one
+    kind today, at a 48-hour grace period; the rest of this file's thinning
+    tests rest on this exact mapping."""
+    assert vectors.THINNED_KINDS == {"activity-outcomes": 48}
 
 
 # --- a discarded-kind signal: row, vectors and blob removed together ----------
@@ -1009,3 +1027,189 @@ def test_a_dry_run_reports_the_prune_without_writing(db, capsys):
     assert row is not None, "a dry run must write nothing"
     out = capsys.readouterr().out
     assert "registry: would prune 1 stale cold_dedup_keys entry(ies)" in out
+
+
+# --- thinning: library/decisions/0001's Thinned section (knowledge#1228) ----
+#
+# `activity-outcomes` at a 48-hour grace period, bucketed by ISO week
+# (Monday 00:00 UTC to the next Monday). `ds._now` is monkeypatched to a
+# fixed instant for every test below that depends on the grace period, so
+# the 47/49-hour boundary and the week boundary are exact rather than
+# racing the real clock.
+
+# A Thursday, comfortably mid-week (ISO week 45 of 2026: Monday 2026-11-02
+# 00:00 to Monday 2026-11-09 00:00) so every offset this file uses relative
+# to it (up to 49 hours back) lands nowhere near a week boundary.
+THIN_NOW = _dt.datetime(2026, 11, 5, 12, 0, 0)
+
+# Two weeks after `THIN_NOW` — used by tests that plant fixed, already-old
+# `ingested_at` values and only need "now" far enough past every row's own
+# 48-hour grace, not a specific offset from any one of them.
+THIN_FAR_FUTURE = _dt.datetime(2026, 11, 20, 0, 0, 0)
+
+
+def _iso(dt: _dt.datetime) -> str:
+    return dt.isoformat(" ")
+
+
+def test_a_report_within_its_48_hour_grace_is_kept_though_not_its_weeks_first(
+        db, monkeypatch):
+    """The 48-hour window: a report 47 hours old is kept; one 49 hours old
+    that is not its week's first is removed. Both sit in the same ISO week
+    as `sig_anchor`, which is that week's first report and is always kept,
+    so neither of the other two survives by virtue of being first."""
+    monkeypatch.setattr(ds, "_now", lambda: THIN_NOW)
+    _insert_signal(db, "sig_anchor", "activity-outcomes",
+                    ingested_at="2026-11-02 00:00:01.000000")
+    _insert_signal(db, "sig_old_49h", "activity-outcomes",
+                    ingested_at=_iso(THIN_NOW - _dt.timedelta(hours=49)))
+    _insert_signal(db, "sig_recent_47h", "activity-outcomes",
+                    ingested_at=_iso(THIN_NOW - _dt.timedelta(hours=47)))
+
+    assert ds.run(dry_run=False) == 0
+
+    assert _signal_exists(db, "sig_anchor")
+    assert not _signal_exists(db, "sig_old_49h")
+    assert _signal_exists(db, "sig_recent_47h")
+
+
+def test_the_week_boundary_is_monday_0000_utc_on_both_sides(db, monkeypatch):
+    """A row at 2026-11-08 23:59:59.999999 is still ISO week 45 (the last
+    instant before the boundary) and is NOT the week's first, so it is
+    removed; a row at 2026-11-09 00:00:00.000000, one microsecond later, is
+    ISO week 46's first report and is kept despite sitting right next to a
+    week whose other rows are being thinned."""
+    monkeypatch.setattr(ds, "_now", lambda: THIN_FAR_FUTURE)
+    _insert_signal(db, "sig_w45_first", "activity-outcomes",
+                    ingested_at="2026-11-02 00:00:00.000000")
+    _insert_signal(db, "sig_w45_second", "activity-outcomes",
+                    ingested_at="2026-11-02 12:00:00.000000")
+    _insert_signal(db, "sig_w45_last_instant", "activity-outcomes",
+                    ingested_at="2026-11-08 23:59:59.999999")
+    _insert_signal(db, "sig_w46_first", "activity-outcomes",
+                    ingested_at="2026-11-09 00:00:00.000000")
+
+    assert ds.run(dry_run=False) == 0
+
+    assert _signal_exists(db, "sig_w45_first")
+    assert not _signal_exists(db, "sig_w45_second")
+    assert not _signal_exists(db, "sig_w45_last_instant")
+    assert _signal_exists(db, "sig_w46_first")
+
+
+def test_the_weeks_first_report_is_kept_when_it_is_cold_and_the_rest_hot(
+        db, monkeypatch):
+    """A kept report still moves cold after its own 2-day hot window, so
+    the week's first report may already be cold when the sweep thins that
+    week's hot copies — and that cold first report is still the one kept."""
+    monkeypatch.setattr(ds, "_now", lambda: THIN_FAR_FUTURE)
+    _insert_cold_signal("sig_cold_first", "activity-outcomes",
+                        ingested_at="2026-11-02 00:00:00.000000")
+    _insert_signal(db, "sig_hot_second", "activity-outcomes",
+                    ingested_at="2026-11-02 12:00:00.000000")
+
+    assert ds.run(dry_run=False) == 0
+
+    assert _cold_signal_exists("sig_cold_first")
+    assert not _signal_exists(db, "sig_hot_second")
+
+
+def test_a_referenced_copy_is_kept_though_not_the_weeks_first(db, monkeypatch):
+    """A referenced signal is kept whatever its own rule says — including
+    the thinning rule: a non-first, past-grace copy that some other
+    remaining record still references survives, while an otherwise
+    identical, unreferenced copy of the same week is removed — the
+    contrast that shows the reference, not an idle thinning rule, is what
+    kept the first one."""
+    monkeypatch.setattr(ds, "_now", lambda: THIN_FAR_FUTURE)
+    _insert_signal(db, "sig_anchor", "activity-outcomes",
+                    ingested_at="2026-11-02 00:00:00.000000")
+    _insert_signal(db, "sig_referenced", "activity-outcomes",
+                    ingested_at="2026-11-02 12:00:00.000000")
+    _insert_signal(db, "sig_unreferenced", "activity-outcomes",
+                    ingested_at="2026-11-02 13:00:00.000000")
+    _insert_signal(db, "sig_b", "note", refs={"target": "sig_referenced"})
+
+    assert ds.run(dry_run=False) == 0
+
+    assert _signal_exists(db, "sig_referenced")
+    assert not _signal_exists(db, "sig_unreferenced")
+
+
+def test_a_thinned_blob_is_removed_only_when_unreferenced(db, monkeypatch):
+    """Of two reports thinning would otherwise remove, the one whose blob
+    only it names loses that blob; the one whose blob the week's kept
+    first report still names keeps it."""
+    monkeypatch.setattr(ds, "_now", lambda: THIN_FAR_FUTURE)
+    monkeypatch.setattr(blobs, "QUARANTINE_GRACE_SECONDS", 0)
+    shared_ref = blobs.write_blob(b"still named by the kept first report")
+    lone_ref = blobs.write_blob(b"named by nothing once this one is gone")
+    _insert_signal(db, "sig_anchor", "activity-outcomes",
+                    meta={"blob_ref": shared_ref},
+                    ingested_at="2026-11-02 00:00:00.000000")
+    _insert_signal(db, "sig_candidate_shared", "activity-outcomes",
+                    meta={"blob_ref": shared_ref},
+                    ingested_at="2026-11-02 12:00:00.000000")
+    _insert_signal(db, "sig_candidate_lone", "activity-outcomes",
+                    meta={"blob_ref": lone_ref},
+                    ingested_at="2026-11-02 13:00:00.000000")
+
+    assert ds.run(dry_run=False) == 0
+
+    assert not _signal_exists(db, "sig_candidate_shared")
+    assert not _signal_exists(db, "sig_candidate_lone")
+    assert blobs.read_blob(shared_ref) == b"still named by the kept first report"
+    with pytest.raises(FileNotFoundError):
+        blobs.read_blob(lone_ref)
+
+
+def test_other_kinds_are_untouched_including_the_three_snapshot_kinds(
+        db, monkeypatch):
+    """No kind but `activity-outcomes` is thinned — `cost-report`,
+    `security-report` and `warrant-report` each keep every version, exactly
+    like any other kind not in `THINNED_KINDS`, even laid out the same way
+    a thinned kind's discarded copies would be (several reports in one ISO
+    week, all well past any grace period). An `activity-outcomes` row laid
+    out the identical way, in the same pass, IS thinned — proof this pass
+    actually ran rather than the other three kinds surviving because
+    nothing did."""
+    monkeypatch.setattr(ds, "_now", lambda: THIN_FAR_FUTURE)
+    for kind in ("cost-report", "security-report", "warrant-report"):
+        _insert_signal(db, f"sig_{kind}_1", kind,
+                        ingested_at="2026-11-02 00:00:00.000000")
+        _insert_signal(db, f"sig_{kind}_2", kind,
+                        ingested_at="2026-11-02 12:00:00.000000")
+        _insert_signal(db, f"sig_{kind}_3", kind,
+                        ingested_at="2026-11-03 00:00:00.000000")
+    _insert_signal(db, "sig_activity_1", "activity-outcomes",
+                    ingested_at="2026-11-02 00:00:00.000000")
+    _insert_signal(db, "sig_activity_2", "activity-outcomes",
+                    ingested_at="2026-11-02 12:00:00.000000")
+
+    assert ds.run(dry_run=False) == 0
+
+    for kind in ("cost-report", "security-report", "warrant-report"):
+        for n in (1, 2, 3):
+            assert _signal_exists(db, f"sig_{kind}_{n}")
+    assert _signal_exists(db, "sig_activity_1")
+    assert not _signal_exists(db, "sig_activity_2")
+
+
+def test_a_second_thinning_pass_removes_nothing_new(db, monkeypatch):
+    """Idempotent, like the discard sweep: once a pass has thinned a week
+    down to its first report, a second pass over the same data finds
+    nothing further to do."""
+    monkeypatch.setattr(ds, "_now", lambda: THIN_FAR_FUTURE)
+    _insert_signal(db, "sig_anchor", "activity-outcomes",
+                    ingested_at="2026-11-02 00:00:00.000000")
+    _insert_signal(db, "sig_candidate", "activity-outcomes",
+                    ingested_at="2026-11-02 12:00:00.000000")
+
+    assert ds.run(dry_run=False) == 0
+    assert _signal_exists(db, "sig_anchor")
+    assert not _signal_exists(db, "sig_candidate")
+
+    assert ds.run(dry_run=False) == 0
+
+    assert _signal_exists(db, "sig_anchor")
+    assert not _signal_exists(db, "sig_candidate")

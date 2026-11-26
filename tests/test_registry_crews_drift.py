@@ -57,6 +57,19 @@ def test_the_enumerations_have_not_drifted():
     assert project_registry.MODEL_TIERS == ("opus", "sonnet")
 
 
+def test_entity_is_a_declared_post_field():
+    """§6.8's entity paragraph (CQ·261): `POST /registry/crews` accepts
+    `entity` the way it accepts every other optional field, through the
+    same declared set `PATCH /registry/crews/{slug}` reuses."""
+    assert "entity" in project_registry._POST_FIELDS
+
+
+def test_github_owner_is_a_declared_post_field():
+    """CQ·274: `crew_registration.register` sends `github_owner`, and
+    `POST /registry/crews` must declare it rather than silently drop it."""
+    assert "github_owner" in project_registry._POST_FIELDS
+
+
 def test_the_privacy_invariant_matches_adr_0043():
     """A private crew that is not local-kb or that publishes task text is
     refused, and nothing else about `private` is checked — the exact shape
@@ -130,3 +143,14 @@ def test_privacy_invariant_errors_conditions_match_the_live_checkout():
     assert 'if unit.get("private") is not True:' in text
     assert 'if unit.get("kb") != "local":' in text
     assert 'if unit.get("task_text_public") is True:' in text
+
+
+def test_crew_registration_validates_entity_once_the_live_checkout_sends_it():
+    """§6.8's entity paragraph (CQ·261): `crew_registration.register` is
+    the one caller of `POST /registry/crews`, and agent-platform#1166 is
+    that repo's own change to send `entity` and validate it against the
+    install's list the way `build_row` validates every other field. Like
+    every cross-repo half in this file, it never runs in CI, which has no
+    agent-platform checkout."""
+    text = _source("crew_registration.py")
+    assert "spec.entity not in install_entities" in text

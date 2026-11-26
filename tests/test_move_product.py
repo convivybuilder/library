@@ -294,6 +294,17 @@ def _crewed_tokens(tmp_path, monkeypatch):
         "crew-b-token": {"name": "b", "products": ["*"], "crew": "crew-bravo"},
     }))
     monkeypatch.setattr(identity, "TOKENS", tokens)
+    # A crew-bound credential now needs a registry row to resolve at all
+    # (§2.7 rule 1) — unassigned (no `entity`), so these two crews narrow
+    # exactly as before this change.
+    conn = sqlite3.connect(store.DB_PATH)
+    conn.executemany(
+        "INSERT INTO project_registry (slug, entry, updated_at, updated_by) "
+        "VALUES (?,?,?,?)",
+        [("crew-alpha", json.dumps({"repos": []}), T0, "t"),
+         ("crew-bravo", json.dumps({"repos": []}), T0, "t")])
+    conn.commit()
+    conn.close()
 
 
 def test_a_move_over_another_crews_lease_is_refused_with_its_name(

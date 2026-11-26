@@ -87,6 +87,12 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "DB_PATH", db)
     monkeypatch.setattr(identity, "TOKENS", tokens)
     monkeypatch.setattr(store, "WRITES_ENABLED", True)
+    # No file here is a single-entity install (`install_entities()` ==
+    # `["default"]`), so `HARROW`'s `entity: "default"` is always listed —
+    # deterministically, never against whatever `/opt/builder/install.json`
+    # happens to hold on the machine running this test.
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD",
+                        tmp_path / "no-install-record.json")
     return TestClient(libapp.app)
 
 
@@ -100,18 +106,28 @@ def _seed(document=None):
                              actor=ACTOR)
 
 
+def _with_null_entity(document):
+    """`REGISTRY`'s own crews, each with the `entity` key `GET /registry`
+    now serves on every one (§6.8's entity paragraph, CQ·261) — `null`,
+    since none of them is stored with one. `_`-prefixed metadata is
+    untouched."""
+    return {slug: ({**entry, "entity": None} if not slug.startswith("_")
+                   else entry)
+            for slug, entry in document.items()}
+
+
 def test_an_agent_credential_reads_the_document(client):
     _seed()
     r = client.get("/registry", headers=_h(AGENT))
     assert r.status_code == 200
-    assert r.json() == REGISTRY
+    assert r.json() == _with_null_entity(REGISTRY)
 
 
 def test_a_system_credential_reads_the_document(client):
     _seed()
     r = client.get("/registry", headers=_h(SYSTEM))
     assert r.status_code == 200
-    assert r.json() == REGISTRY
+    assert r.json() == _with_null_entity(REGISTRY)
 
 
 def test_the_response_carries_a_private_crew(client):
@@ -166,7 +182,8 @@ def test_refuses_any_parameter(client):
 # --- POST /registry/crews (CQ·242) --------------------------------------------
 
 
-HARROW = {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"]}
+HARROW = {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"],
+          "entity": "default"}
 
 
 def test_an_orchestrator_credential_registers_a_public_crew(client):
@@ -180,7 +197,8 @@ def test_an_orchestrator_credential_registers_a_public_crew(client):
 def test_an_orchestrator_credential_registers_a_private_crew(client):
     _seed()
     payload = {"slug": "wick", "display": "Wick",
-               "repos": ["wick-app"], "private": True, "kb": "local"}
+               "repos": ["wick-app"], "private": True, "kb": "local",
+               "entity": "default"}
     r = client.post("/registry/crews", headers=_h(ORCHESTRATOR), json=payload)
     assert r.status_code == 201, r.text
     assert r.json()["private"] is True
@@ -214,7 +232,8 @@ def test_a_registered_private_crew_resolves_without_restart_or_reload(
     assert table_mode.resolve("wick") is None
 
     payload = {"slug": "wick", "display": "Wick",
-               "repos": ["wick-app"], "private": True, "kb": "local"}
+               "repos": ["wick-app"], "private": True, "kb": "local",
+               "entity": "default"}
     r = client.post("/registry/crews", headers=_h(ORCHESTRATOR), json=payload)
     assert r.status_code == 201, r.text
 
@@ -225,7 +244,7 @@ def test_a_registered_private_crew_resolves_without_restart_or_reload(
 def test_refuses_a_private_crew_with_central_kb(client):
     _seed()
     payload = {"slug": "wick", "display": "Wick",
-               "repos": ["wick-app"], "private": True}
+               "repos": ["wick-app"], "private": True, "entity": "default"}
     r = client.post("/registry/crews", headers=_h(ORCHESTRATOR), json=payload)
     assert r.status_code == 400
     assert "private" in r.json()["error"]
@@ -235,7 +254,7 @@ def test_refuses_a_private_crew_with_a_kb_project(client):
     _seed()
     payload = {"slug": "wick", "display": "Wick",
                "repos": ["wick-app"], "private": True, "kb": "local",
-               "kb_project": "wick"}
+               "kb_project": "wick", "entity": "default"}
     r = client.post("/registry/crews", headers=_h(ORCHESTRATOR), json=payload)
     assert r.status_code == 400
     assert "kb_project" in r.json()["error"]
@@ -300,6 +319,32 @@ def test_refuses_a_missing_required_field(client):
     assert "display" in r.json()["error"]
 
 
+# --- github_owner, and refusing a field POST does not declare (CQ·274) ------
+
+
+def test_stores_github_owner(client):
+    _seed()
+    payload = {**HARROW, "github_owner": "harrow-owner"}
+    r = client.post("/registry/crews", headers=_h(ORCHESTRATOR), json=payload)
+    assert r.status_code == 201, r.text
+    assert r.json()["github_owner"] == "harrow-owner"
+    assert client.get(
+        "/registry", headers=_h()).json()["harrow"]["github_owner"] == (
+        "harrow-owner")
+
+
+@pytest.mark.parametrize("field,value", [
+    ("repo_owners", {"harrow-app": "someone-else"}),
+    ("nonsense_field", "x")])
+def test_refuses_a_field_post_does_not_declare(client, field, value):
+    _seed()
+    payload = {**HARROW, field: value}
+    r = client.post("/registry/crews", headers=_h(ORCHESTRATOR), json=payload)
+    assert r.status_code == 400
+    assert r.json()["error"] == f"{field}: not a field this route accepts"
+    assert "harrow" not in client.get("/registry", headers=_h()).json()
+
+
 def test_refuses_while_writes_are_disabled(client, monkeypatch):
     _seed()
     monkeypatch.setattr(store, "WRITES_ENABLED", False)
@@ -310,6 +355,95 @@ def test_refuses_while_writes_are_disabled(client, monkeypatch):
 def test_refuses_registration_against_an_empty_table(client):
     r = client.post("/registry/crews", headers=_h(ORCHESTRATOR), json=HARROW)
     assert r.status_code == 503
+
+
+# --- entity, on POST /registry/crews (CQ·261 and CQ·262, §6.8's entity
+# paragraph) ------------------------------------------------------------------
+
+
+@pytest.fixture
+def install_entities(monkeypatch, tmp_path):
+    """The install's own entity list (`["acme"]`), for the entity tests
+    below."""
+    record = tmp_path / "install.json"
+    record.write_text(json.dumps({"entities": ["acme"]}))
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD", record)
+    return record
+
+
+def test_refuses_registration_with_no_entity(client):
+    _seed()
+    payload = {k: v for k, v in HARROW.items() if k != "entity"}
+    r = client.post("/registry/crews", headers=_h(ORCHESTRATOR), json=payload)
+    assert r.status_code == 400
+    assert r.json()["error"] == "entity: required, one of the install's entities"
+    assert "harrow" not in client.get("/registry", headers=_h()).json()
+
+
+def test_refuses_registration_with_a_null_entity(client):
+    _seed()
+    payload = {**HARROW, "entity": None}
+    r = client.post("/registry/crews", headers=_h(ORCHESTRATOR), json=payload)
+    assert r.status_code == 400
+    assert r.json()["error"] == "entity: required, one of the install's entities"
+
+
+def test_refuses_400_not_503_with_no_entity_and_a_malformed_install_record(
+        client, monkeypatch, tmp_path):
+    """A missing `entity` is refused as a schema error, before the route
+    would ever read `INSTALL_RECORD` to judge membership — so a malformed
+    install file never turns this refusal into a 503."""
+    record = tmp_path / "install.json"
+    record.write_text("not json")
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD", record)
+    _seed()
+    payload = {k: v for k, v in HARROW.items() if k != "entity"}
+    r = client.post("/registry/crews", headers=_h(ORCHESTRATOR), json=payload)
+    assert r.status_code == 400
+    assert r.json()["error"] == "entity: required, one of the install's entities"
+
+
+def test_registers_a_crew_with_a_listed_entity(client, install_entities):
+    _seed()
+    payload = {**HARROW, "entity": "acme"}
+    r = client.post("/registry/crews", headers=_h(ORCHESTRATOR), json=payload)
+    assert r.status_code == 201, r.text
+    assert r.json()["entity"] == "acme"
+
+
+def test_refuses_an_unlisted_entity(client, install_entities):
+    _seed()
+    payload = {**HARROW, "entity": "beta"}
+    r = client.post("/registry/crews", headers=_h(ORCHESTRATOR), json=payload)
+    assert r.status_code == 400
+    assert "entity" in r.json()["error"]
+    assert "harrow" not in client.get("/registry", headers=_h()).json()
+
+
+def test_refuses_503_when_the_install_record_is_unavailable(
+        client, monkeypatch, tmp_path):
+    record = tmp_path / "install.json"
+    record.write_text("not json")
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD", record)
+    _seed()
+    payload = {**HARROW, "entity": "acme"}
+    r = client.post("/registry/crews", headers=_h(ORCHESTRATOR), json=payload)
+    assert r.status_code == 503
+    assert "harrow" not in client.get("/registry", headers=_h()).json()
+
+
+def test_get_registry_serves_entity_null_for_a_crew_with_none(client):
+    _seed()
+    r = client.get("/registry", headers=_h())
+    assert r.json()["oldmill"]["entity"] is None
+
+
+def test_get_registry_serves_a_crews_assigned_entity(client, install_entities):
+    _seed()
+    payload = {**HARROW, "entity": "acme"}
+    client.post("/registry/crews", headers=_h(ORCHESTRATOR), json=payload)
+    r = client.get("/registry", headers=_h())
+    assert r.json()["harrow"]["entity"] == "acme"
 
 
 # --- PATCH /registry/crews/{slug} (CQ·249) ------------------------------------
@@ -405,6 +539,34 @@ def test_patch_refuses_null_on_an_always_carried_field(client):
                      json={"display": None})
     assert r.status_code == 400
     assert "display" in r.json()["error"]
+
+
+def test_patch_sets_a_listed_entity(client, install_entities):
+    _seed_built(OLDMILL_BUILT, QUILL_BUILT)
+    r = client.patch("/registry/crews/oldmill", headers=_h(ORCHESTRATOR),
+                     json={"entity": "acme"})
+    assert r.status_code == 200, r.text
+    assert r.json()["changed"] == ["entity"]
+    assert client.get("/registry", headers=_h()).json()["oldmill"]["entity"] == "acme"
+
+
+def test_patch_refuses_an_unlisted_entity(client, install_entities):
+    _seed_built(OLDMILL_BUILT, QUILL_BUILT)
+    r = client.patch("/registry/crews/oldmill", headers=_h(ORCHESTRATOR),
+                     json={"entity": "beta"})
+    assert r.status_code == 400
+    assert "entity" in r.json()["error"]
+
+
+def test_patch_refuses_null_on_entity(client, install_entities):
+    _seed_built(OLDMILL_BUILT, QUILL_BUILT)
+    client.patch("/registry/crews/oldmill", headers=_h(ORCHESTRATOR),
+                 json={"entity": "acme"})
+    r = client.patch("/registry/crews/oldmill", headers=_h(ORCHESTRATOR),
+                     json={"entity": None})
+    assert r.status_code == 400
+    assert "entity" in r.json()["error"]
+    assert client.get("/registry", headers=_h()).json()["oldmill"]["entity"] == "acme"
 
 
 def test_patch_removes_an_optional_field_with_null(client):

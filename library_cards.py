@@ -27,8 +27,10 @@ the Individuator's — the closest authenticated fact available today, and a
 placeholder until that per-agent credential exists.
 
 **`state` moves exactly once, through `revoke`, below.** `POST
-/tokens/revoke` (issue_01M12NE155ABV0K2K50P6CBWKJ) calls it; this module
-still issues every card `active`.
+/tokens/revoke` and `store.record_spend`'s hard-cap wiring
+(`revoke_for_hard_cap`, library/specs/library-card-credential-and-
+revocation-plan §5) are its only two callers; this module still issues
+every card `active`.
 
 **`issue` mints the card's own secret and stores only its hash
 (library/specs/library-card-credential-and-revocation-plan §1).** The
@@ -47,7 +49,7 @@ import secrets
 
 import call_slips
 import credential_binding
-from store import new_ulid
+from store import ledger_scope_name, new_ulid
 
 STATE_ACTIVE = "active"
 STATE_REVOKED = "revoked"
@@ -81,12 +83,14 @@ def issue(conn, *, slip, actor: str, protocol_version: int, bound_machine: str,
     Takes the slip row rather than separate `item_id`/`product` arguments so
     there is exactly one place — `call_slips.redeem`'s return value — that
     can supply them, and a caller cannot issue a card for a slip it never
-    actually consumed. The same row is where `crew` and the granted
-    `profile` come from: `slip["crew"]` is what `call_slips.mint` recorded
-    from the checkout credential, and `profile` is `grant.bundle.profile`
-    off the grant the slip was minted with, through `call_slips.grant_of` —
-    both are read off the slip rather than taken as separate arguments, for
-    the same one-source-of-truth reason.
+    actually consumed. The same row is where `crew`, `entity` and the
+    granted `profile` come from: `slip["crew"]` and `slip["entity"]` are
+    what `call_slips.mint` recorded from the checkout credential (contract
+    §2.7: "a card carries the entity of the credential whose checkout
+    minted its slip"), and `profile` is `grant.bundle.profile` off the
+    grant the slip was minted with, through `call_slips.grant_of` — all
+    three are read off the slip rather than taken as separate arguments,
+    for the same one-source-of-truth reason.
 
     **The secret is generated here and returned once.** `card_<ULID>`
     stays the wire-visible `card_id`; the secret is a second, unrelated
@@ -106,15 +110,16 @@ def issue(conn, *, slip, actor: str, protocol_version: int, bound_machine: str,
     secret = "card." + secrets.token_urlsafe(32)
     secret_sha256 = credential_binding.sha256_token(secret)
     crew = slip["crew"]
+    entity = slip["entity"]
     grant = call_slips.grant_of(slip)
     profile = (grant or {}).get("bundle", {}).get("profile")
     conn.execute(
         "INSERT INTO library_cards (id, actor, product, item_id, slip_id, "
         "protocol_version, state, issued_at, secret_sha256, bound_machine, "
-        "crew, profile) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        "crew, profile, entity) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (card_id, actor, slip["product"], slip["item_id"], slip["id"],
          protocol_version, STATE_ACTIVE, now.isoformat(" "),
-         secret_sha256, bound_machine, crew, profile))
+         secret_sha256, bound_machine, crew, profile, entity))
     return card_id, secret
 
 
@@ -160,6 +165,46 @@ def revoke(conn, card_id: str, *, cause: str, by: str,
     return cur.rowcount == 1
 
 
+def revoke_for_hard_cap(conn, ledger_row, day: str, total_micro: int,
+                        entry_id: str) -> int:
+    """Revoke every active card on `ledger_row`'s project and return how
+    many this call revoked
+    (library/specs/library-card-credential-and-revocation-plan §5).
+
+    **Selected by ledger scope, filtered in Python, not by a SQL join.**
+    `issue_items.product` is not normalized, so a card may carry a
+    repository name folded into `ledger_row`'s project — comparing
+    `ledger_scope_name(card["product"])` against `ledger_row["scope_id"]`
+    is the same fold `store.record_spend` already applies to a spend
+    entry's own `item_id`. A finished run's card looks exactly like a live
+    one here, because this reads only `state`; the run register is a
+    pass-through this write lock must not call, and revoking a card
+    nobody presents costs nothing.
+
+    **CALL ONLY INSIDE THE `BEGIN IMMEDIATE` `store.record_spend` ALREADY
+    HOLDS, after its `ledger_days` update and before its `conn.commit()`**
+    — this module opens no transaction of its own, the same contract
+    `revoke` above states. Each row goes through `revoke`, so a card this
+    call races against a concurrent `POST /tokens/revoke` keeps whichever
+    cause got there first.
+    """
+    detail = {"threshold": "hard_cap", "ledger_id": ledger_row["id"],
+              "cap_usd": ledger_row["hard_cap_usd_micro"] / 1_000_000,
+              "total_usd": total_micro / 1_000_000, "day": day,
+              "entry_id": entry_id}
+    rows = conn.execute(
+        "SELECT * FROM library_cards WHERE state = ?",
+        (STATE_ACTIVE,)).fetchall()
+    count = 0
+    for row in rows:
+        if ledger_scope_name(row["product"]) != ledger_row["scope_id"]:
+            continue
+        if revoke(conn, row["id"], cause=CAUSE_HARD_CAP, by="library",
+                 detail=detail):
+            count += 1
+    return count
+
+
 def card_dict(row) -> dict:
     """The wire shape of a library card. `card_id` rather than `id`, matching
     `slip_id`'s own naming on the checkout response — a client already reads
@@ -171,6 +216,11 @@ def card_dict(row) -> dict:
     active card simply carries `None` in the four revocation fields, the
     same "absent is `None`, not an omitted key" shape `grant_of` uses
     elsewhere on this credential.
+
+    **`entity` is the string the card's row carries, or `None`** (contract
+    §2.7), served the same unconditional way: a card minted before this
+    field existed, or from a credential with no entity, reads `None` rather
+    than omitting the key.
     """
     detail = row["revocation_detail"]
     return {
@@ -182,6 +232,7 @@ def card_dict(row) -> dict:
         "state": row["state"],
         "issued_at": row["issued_at"],
         "crew": row["crew"],
+        "entity": row["entity"],
         "revoked_at": row["revoked_at"],
         "revoked_cause": row["revoked_cause"],
         "revoked_by": row["revoked_by"],

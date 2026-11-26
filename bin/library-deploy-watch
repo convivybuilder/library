@@ -59,6 +59,12 @@ module neither owns.
 `dedup_key` (there is no target commit yet to key on), relying on the
 Library's own `dedup_key` collision to keep a stuck network from posting
 more than once.
+
+**This checkout's `origin` fetches over `agentctl git` when it names a
+github.com repository**, never the ambient ssh key or a `gh` login this
+machine does not have — see `AGENTCTL` and `fetch_origin_main` below. A
+failed mint or a missing `agentctl` fails the fetch exactly as a failed
+fetch always has, with no fallback to an ambient credential.
 """
 from __future__ import annotations
 
@@ -87,12 +93,35 @@ STATE_DIR = Path(os.environ.get("LIBRARY_STATE_DIR", str(Path.home() / ".library
 FAILED_TARGET_FILE = STATE_DIR / "deploy-watch-failed-target.json"
 TOKEN_FILE = STATE_DIR / "deploy-watch-token"
 
+# Builder is moving every checkout's origin from ssh to https, and the
+# machine's own GitHub ssh key is going away once that lands — this machine then has
+# no ambient credential a bare `git fetch` against a github.com origin can
+# use (no ssh key, no `gh auth login`). `agentctl git -R <owner>/<repo>
+# <git args>` mints a short-lived, read-only GitHub App token scoped to one
+# repository and runs the git call under it, so this fetch stops depending
+# on either. Found by an absolute path under this user's own ~/.local/bin,
+# since launchd's own PATH is minimal — LIBRARY_DEPLOY_WATCH_AGENTCTL is a
+# test-only override, never set in a real run. A deliberate copy of
+# bin/library-install's and bin/install-library's own identical constant
+# and functions below, not a shared import — see this file's own docstring
+# on why the three scripts stay independent.
+AGENTCTL = Path(os.environ.get("LIBRARY_DEPLOY_WATCH_AGENTCTL",
+                                str(Path.home() / ".local" / "bin" / "agentctl")))
+
 LIBRARY_URL = os.environ.get("LIBRARY_URL", "http://127.0.0.1:8100")
 PROTOCOL_VERSION = "1"
 
 SOURCE = "library-deploy-watch"
 KIND = "deploy_failure"
 PRODUCT = "library"
+
+# **THE SUCCESS RECORD (CQ·271) USES THE SHAPE THE APP KIT SET** for every
+# deploy owner (its CQ·27, issue_01M7ESRDJ0YQWCK66WQ7EEDTV7), so Orient's
+# project sites (E28, CQ·201) read one shape whoever deployed. The Library
+# has one component and no release tags, so `version` is always `-`.
+SUCCESS_KIND = "deploy_success"
+COMPONENT = "library"
+VERSION = "-"
 
 # `bin/library-install` builds a fresh venv from requirements.lock on an
 # ordinary run and may also back up and migrate the vault — matching
@@ -123,12 +152,19 @@ class DeployWatchError(Exception):
     """A step failed in a way that needs a human — never auto-retried harder."""
 
 
-def _run(argv: list[str], timeout_s: float) -> subprocess.CompletedProcess:
+def _run(argv: list[str], timeout_s: float,
+         cwd: Path | None = None) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(argv, capture_output=True, text=True, check=False,
-                              timeout=timeout_s)
+                              timeout=timeout_s, cwd=cwd)
     except subprocess.TimeoutExpired as ex:
         raise DeployWatchError(f"{' '.join(argv)} timed out after {timeout_s}s") from ex
+    except OSError as ex:
+        # Covers a missing or non-executable AGENTCTL (FileNotFoundError /
+        # PermissionError, both OSError subclasses) the same way a missing
+        # git binary would fail — a clear DeployWatchError, never an
+        # uncaught traceback that skips the deploy_failure post below.
+        raise DeployWatchError(f"{' '.join(argv)} failed to start: {ex}") from ex
 
 
 def _git(*args: str, timeout_s: float = NETWORK_TIMEOUT_S) -> subprocess.CompletedProcess:
@@ -155,8 +191,46 @@ def _stash_hint_on_fetch_failure() -> str:
             f"    git -C {REPO_DIR} update-ref -d refs/stash")
 
 
+def _origin_url() -> str:
+    cp = _git("remote", "get-url", "origin")
+    return cp.stdout.strip() if cp.returncode == 0 else ""
+
+
+def _github_owner_repo(url: str) -> str | None:
+    """`owner/repo` when `url` is a github.com remote (https or the git@
+    scp form) naming exactly one owner and one repo; None for
+    anything else — a different host, a local path, or the file:// URL
+    every test fixture's own "origin" uses, which must keep fetching
+    through plain git. A deliberate copy of bin/install-library's and
+    bin/library-install's own function of the same purpose — see this
+    file's own docstring on why the three scripts stay independent."""
+    if url.startswith("git@github.com:"):
+        rest = url[len("git@github.com:"):]
+    elif url.startswith("https://github.com/"):
+        rest = url[len("https://github.com/"):]
+    else:
+        return None
+    rest = rest.rstrip("/")
+    if rest.endswith(".git"):
+        rest = rest[:-len(".git")]
+    parts = rest.split("/")
+    if len(parts) != 2 or not parts[0] or not parts[1]:
+        return None
+    return "/".join(parts)
+
+
 def fetch_origin_main() -> None:
-    cp = _git("fetch", "origin", "main", "--quiet", timeout_s=NETWORK_TIMEOUT_S)
+    owner_repo = _github_owner_repo(_origin_url())
+    if owner_repo:
+        # `agentctl git` takes git's own arguments after the slug and refuses
+        # `-C` ("unrecognized arguments: -C", checked 2026-11-23), so it runs
+        # with REPO_DIR as its working directory instead.
+        argv = [str(AGENTCTL), "git", "-R", owner_repo,
+                "fetch", "origin", "main", "--quiet"]
+        cp = _run(argv, timeout_s=NETWORK_TIMEOUT_S, cwd=REPO_DIR)
+    else:
+        argv = ["git", "-C", str(REPO_DIR), "fetch", "origin", "main", "--quiet"]
+        cp = _run(argv, timeout_s=NETWORK_TIMEOUT_S)
     if cp.returncode != 0:
         raise DeployWatchError(
             f"git fetch origin main failed: {cp.stderr.strip()}"
@@ -338,6 +412,42 @@ def post_failure_signal(body: str, dedup_key: str, refs: dict) -> None:
               file=sys.stderr)
 
 
+def post_success_signal(target: str, deployed_at: str) -> None:
+    """One `deploy_success` signal for a confirmed deploy of `target`.
+
+    Called only after `bin/library-install` exits 0, which it does only once
+    its step (e) has seen `/health` serving the target commit, so the record
+    names a deploy the running service confirmed rather than one merely
+    staged. `deployed_at` is that confirmation time.
+
+    **Best-effort, like `post_failure_signal`**: a failed POST is printed and
+    swallowed, and the deploy it describes still counts as done. Keyed on
+    the target commit, so a re-run for the same commit is answered as a
+    duplicate rather than stored twice."""
+    payload = {
+        "source": SOURCE,
+        "kind": SUCCESS_KIND,
+        "actor": SOURCE,
+        "stream": SOURCE,
+        "product": PRODUCT,
+        "body": (f"kind={SUCCESS_KIND} product={PRODUCT} component={COMPONENT} "
+                 f"commit={target} version={VERSION} deployed_at={deployed_at}"),
+        "dedup_key": f"{SOURCE}:success:{target}",
+    }
+    try:
+        token = load_token()
+        result = post_signal(payload, token)
+        print(f"library-deploy-watch: deploy_success signal for {target}: {result}",
+              file=sys.stderr)
+    except DeployWatchError as ex:
+        print(f"library-deploy-watch: could not post deploy_success signal: {ex}",
+              file=sys.stderr)
+
+
+def _utc_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
 def run() -> int:
     try:
         fetch_origin_main()
@@ -384,6 +494,19 @@ def run() -> int:
         # such warning invisible.
         print(cp.stdout + cp.stderr, end="")
         print(f"library-deploy-watch: bin/library-install succeeded for {target}")
+        # **THE RECORD NAMES THE COMMIT THE INSTALLER CONFIRMED, NOT `target`.**
+        # `bin/library-install` fetches again and deploys whatever
+        # `origin/main` is by then, writing that commit to DEPLOYED_COMMIT
+        # and confirming `/health` against it. A merge landing between this
+        # process's fetch and the installer's makes `target` a superseded
+        # commit the service is not serving (reviewer, library#377 round 1).
+        confirmed = read_deployed_commit()
+        if confirmed is None:
+            print("library-deploy-watch: DEPLOYED_COMMIT unreadable after a "
+                  "successful install; no deploy_success signal posted",
+                  file=sys.stderr)
+        else:
+            post_success_signal(confirmed, _utc_now())
         return 0
 
     output = cp.stdout + cp.stderr

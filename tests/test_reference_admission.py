@@ -1321,6 +1321,24 @@ def test_a_crew_scoped_agent_creating_in_its_own_project_is_admitted(client, hel
     tokens.write_text(json.dumps({crew_token: {"name": "co-library", "products": ["library"],
                                                "crew": "library"}}))
     monkeypatch.setattr(identity, "TOKENS", tokens)
+    # A crew-bound credential now needs a registry row to resolve at all
+    # (§2.7 rule 1) — unassigned (no `entity`), so `library` narrows
+    # exactly as before this change.
+    db = tmp_path / "control.db"
+    conn = sqlite3.connect(db)
+    conn.executescript("""
+        CREATE TABLE project_registry (
+            id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE,
+            entry TEXT NOT NULL, updated_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL);
+    """)
+    conn.execute(
+        "INSERT INTO project_registry (slug, entry, updated_at, updated_by) "
+        "VALUES (?,?,?,?)",
+        ("library", json.dumps({"repos": []}), "2026-11-01 00:00:00.000000", "t"))
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(store, "DB_PATH", db)
     r = client.post("/reference/admission", headers=_h(crew_token),
                     json={"frontmatter": _fm(id=NEW_ID), "owner": "co-library",
                           "path": NEW_PATH, "create": True})

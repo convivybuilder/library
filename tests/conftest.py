@@ -287,7 +287,7 @@ def ledger_tables():
                 id TEXT PRIMARY KEY, scope_kind TEXT NOT NULL,
                 scope_id TEXT NOT NULL, warn_usd_micro INTEGER,
                 soft_cap_usd_micro INTEGER, hard_cap_usd_micro INTEGER,
-                per_run_cap_usd_micro INTEGER,
+                per_run_cap_usd_micro INTEGER, subscription_cap_usd_micro INTEGER,
                 state TEXT NOT NULL DEFAULT 'live', granted_by TEXT NOT NULL,
                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
             CREATE UNIQUE INDEX IF NOT EXISTS uq_ledgers_one_live_per_scope
@@ -301,9 +301,10 @@ def ledger_tables():
                 usd_micro INTEGER NOT NULL, at TEXT NOT NULL,
                 ingested_at TEXT NOT NULL, source TEXT NOT NULL,
                 product TEXT NOT NULL, run_id TEXT, agent TEXT, model TEXT,
-                item_id TEXT, person TEXT, team TEXT, reported_by TEXT NOT NULL,
+                item_id TEXT, epic_id TEXT, person TEXT, team TEXT,
+                reported_by TEXT NOT NULL,
                 dedup_key TEXT UNIQUE, voided_at TEXT, voided_by TEXT,
-                void_reason TEXT);
+                void_reason TEXT, lane TEXT);
         """)
         conn.commit()
         conn.close()
@@ -341,3 +342,23 @@ def kb_registry(tmp_path, monkeypatch):
     # Cleared while `REGISTRY_PATH` still points here, so the next test's
     # first read repopulates from whatever `monkeypatch` restores.
     projects.reload()
+
+
+# The canonical list of files whose tests run this repo's own code in a
+# child process (subprocess_untraced.txt's own comment says how to add one,
+# and what the tab-separated second field is for). ci.yml's pull_request job
+# reads the same file, through scripts/select_subprocess_untraced.py, to run
+# a file here only when the PR's diff touches its own paths; this hook marks
+# every filename in the first field regardless, so `pytest -m
+# subprocess_untraced` finds all of them from any working directory.
+_SUBPROCESS_UNTRACED_FILES = frozenset(
+    line.strip().split("\t", 1)[0]
+    for line in (Path(__file__).parent / "subprocess_untraced.txt").read_text().splitlines()
+    if line.strip() and not line.strip().startswith("#")
+)
+
+
+def pytest_collection_modifyitems(items):
+    for item in items:
+        if Path(item.fspath).name in _SUBPROCESS_UNTRACED_FILES:
+            item.add_marker(pytest.mark.subprocess_untraced)

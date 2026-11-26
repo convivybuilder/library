@@ -35,20 +35,42 @@ DOC_ID = "platform/decisions/0022-library-repo"
 
 # Ids, kinds, projects, statuses and audiences chosen so every filter has both a
 # match and a non-match — a filter test whose corpus only contains matches
-# passes when the WHERE clause is dropped entirely.
+# passes when the WHERE clause is dropped entirely. `applies_to` singles out
+# DOC_ID and session-pane with a shared `src/auth` path, so a substring filter
+# has both a match and a non-match too.
 DOCS = [
-    (DOC_ID, "decision", "platform", "current", ["team"]),
+    (DOC_ID, "decision", "platform", "current", ["team"], ["src/auth/**"]),
     ("platform/decisions/0048-deny-list", "decision", "platform", "current",
-     ["team", "architect"]),
-    ("deck/specs/session-pane", "spec", "deck", "current", ["team"]),
-    ("deck/decisions/0002-typed-wire", "decision", "deck", "draft", ["architect"]),
+     ["team", "architect"], ["src/other/**"]),
+    ("deck/specs/session-pane", "spec", "deck", "current", ["team"],
+     ["src/auth/session.py"]),
+    ("deck/decisions/0002-typed-wire", "decision", "deck", "draft",
+     ["architect"], []),
     # `archived` rather than a made-up status: both writers — the knowledge
     # repo's `scripts/validate.py` and agent-platform's `knowledge.py` —
     # reject any status outside {draft, current, deprecated, archived}, so a
     # document carrying one cannot be indexed and a test asserting it is
     # reachable asserts nothing about the real corpus
     # (issue_01M1MWRXAZ5NRH10NP6Z9MBH0C).
-    ("fennick/runbooks/archived-thing", "runbook", "fennick", "archived", ["team"]),
+    ("fennick/runbooks/archived-thing", "runbook", "fennick", "archived",
+     ["team"], []),
+]
+
+# A literal `%` and a literal `_` — `LIKE`'s own wildcards — each paired with
+# a document that would ALSO match if the character were left unescaped: one
+# whose path falls where the wildcard would reach, one where it would not.
+# `escape-percent-hit` and `escape-underscore-hit` are what the filter must
+# return; `escape-percent-miss` and `escape-underscore-miss` are what it must
+# not, which only holds if the character is escaped before it reaches `LIKE`.
+APPLIES_TO_ESCAPE_DOCS = [
+    ("platform/specs/escape-percent-hit", "spec", "platform", "current", [],
+     ["disc50%off"]),
+    ("platform/specs/escape-percent-miss", "spec", "platform", "current", [],
+     ["disc50xxxoff"]),
+    ("platform/specs/escape-underscore-hit", "spec", "platform", "current",
+     [], ["path/a_b/thing"]),
+    ("platform/specs/escape-underscore-miss", "spec", "platform", "current",
+     [], ["path/axb/thing"]),
 ]
 
 # **AUDIENCE VALUES THIS SERVICE DOES NOT CONTROL.** The knowledge index is
@@ -118,16 +140,17 @@ def client(tmp_path, monkeypatch):
         CREATE TABLE docs (
             id TEXT PRIMARY KEY, source_ref TEXT, kind TEXT, project TEXT,
             title TEXT, status TEXT, topics TEXT, audience TEXT,
-            last_reviewed TEXT, updated_at TEXT, body TEXT, body_hash TEXT);
+            applies_to TEXT, last_reviewed TEXT, updated_at TEXT, body TEXT,
+            body_hash TEXT);
     """)
-    for doc_id, kind, project, status, audience in DOCS:
+    for doc_id, kind, project, status, audience, applies_to in DOCS:
         iconn.execute(
             "INSERT INTO docs (id, source_ref, kind, project, title, status, "
-            "topics, audience, body, last_reviewed, updated_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "topics, audience, applies_to, body, last_reviewed, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (doc_id, f"{doc_id}.md", kind, project, f"title of {doc_id}",
-             status, "[]", json.dumps(audience), f"body of {doc_id}",
-             "2026-08-01", "2026-08-02"))
+             status, "[]", json.dumps(audience), json.dumps(applies_to),
+             f"body of {doc_id}", "2026-08-01", "2026-08-02"))
     for doc_id, kind, project, status, raw_audience, raw_topics in RAW_AUDIENCE_DOCS:
         iconn.execute(
             "INSERT INTO docs (id, source_ref, kind, project, title, status, "
@@ -136,6 +159,14 @@ def client(tmp_path, monkeypatch):
             (doc_id, f"{doc_id}.md", kind, project, f"title of {doc_id}",
              status, raw_topics, raw_audience, f"body of {doc_id}",
              "2026-08-01", "2026-08-02"))
+    for doc_id, kind, project, status, audience, applies_to in APPLIES_TO_ESCAPE_DOCS:
+        iconn.execute(
+            "INSERT INTO docs (id, source_ref, kind, project, title, status, "
+            "topics, audience, applies_to, body, last_reviewed, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (doc_id, f"{doc_id}.md", kind, project, f"title of {doc_id}",
+             status, "[]", json.dumps(audience), json.dumps(applies_to),
+             f"body of {doc_id}", "2026-08-01", "2026-08-02"))
     _hash_bodies(iconn)
     iconn.commit()
     iconn.close()
@@ -254,7 +285,7 @@ def test_listing_returns_the_default_status_corpus(client):
     r = _list(client)
     assert r.status_code == 200
     assert "fennick/runbooks/archived-thing" not in _ids(r)
-    assert r.json()["total"] == 11
+    assert r.json()["total"] == 15
 
 
 def test_listing_is_ordered_by_id_so_paging_is_stable(client):
@@ -390,7 +421,7 @@ def test_a_first_line_past_the_scan_bound_still_gives_a_blurb():
 
 def test_listing_reports_truncation_and_total(client):
     r = _list(client, limit=2)
-    assert r.json()["count"] == 2 and r.json()["total"] == 11
+    assert r.json()["count"] == 2 and r.json()["total"] == 15
     assert r.json()["truncated"] is True
     assert _list(client).json()["truncated"] is False
 
@@ -403,7 +434,10 @@ def test_the_fleet_wide_view_is_the_unfiltered_one(client):
         "deck/decisions/0002-typed-wire", "platform/specs/null-audience",
         "platform/specs/empty-audience", "platform/specs/broken-audience",
         "platform/specs/broken-topics", "platform/specs/good-topics",
-        "platform/specs/object-audience", "platform/specs/scalar-audience"}
+        "platform/specs/object-audience", "platform/specs/scalar-audience",
+        "platform/specs/escape-percent-hit", "platform/specs/escape-percent-miss",
+        "platform/specs/escape-underscore-hit",
+        "platform/specs/escape-underscore-miss"}
 
 
 def test_the_crew_scoped_view_is_the_same_route_with_project(client):
@@ -437,6 +471,39 @@ def test_audience_does_not_match_a_substring_of_another_audience(client):
     assert _ids(_list(client, audience="tea")) == []
 
 
+def test_applies_to_matches_substring_of_any_array_element(client):
+    """`?applies_to=src/auth` has to match a document whose array holds a
+    longer path carrying that text, which a naive `=` against the stored
+    text would miss — the control is the non-match it must still exclude."""
+    got = set(_ids(_list(client, applies_to="src/auth")))
+    assert got == {DOC_ID, "deck/specs/session-pane"}
+
+
+def test_an_unmatched_applies_to_narrows_to_nothing(client):
+    assert _ids(_list(client, applies_to="nobody-applies-here")) == []
+
+
+def test_an_empty_applies_to_is_ignored_like_an_empty_kind_or_project(client):
+    """Matching `kind`/`project`'s own treatment of an empty value: the
+    walrus check (`if (applies_to := ...):`) is falsy on `""`, so the filter
+    never runs rather than being refused or matching nothing."""
+    assert _ids(_list(client, applies_to="")) == _ids(_list(client))
+
+
+def test_a_literal_percent_in_applies_to_matches_only_itself(client):
+    """Unescaped, `%` is `LIKE`'s own wildcard and `50%` would also match
+    `disc50xxxoff` — the document this filter must exclude."""
+    got = set(_ids(_list(client, applies_to="50%")))
+    assert got == {"platform/specs/escape-percent-hit"}
+
+
+def test_a_literal_underscore_in_applies_to_matches_only_itself(client):
+    """Unescaped, `_` is `LIKE`'s own single-character wildcard and `a_b`
+    would also match `axb` — the document this filter must exclude."""
+    got = set(_ids(_list(client, applies_to="a_b")))
+    assert got == {"platform/specs/escape-underscore-hit"}
+
+
 def test_filters_combine(client):
     assert _ids(_list(client, project="deck", status="draft")) == [
         "deck/decisions/0002-typed-wire"]
@@ -453,8 +520,8 @@ def test_listing_refuses_an_unrecognised_parameter(client):
     assert r.status_code == 400
     assert r.json()["unknown"] == ["sort"]
     assert r.json()["supported"] == sorted(
-        ["audience", "binds_agents", "binds_crews", "binds_topics", "kind",
-         "limit", "offset", "project", "status"])
+        ["applies_to", "audience", "binds_agents", "binds_crews",
+         "binds_topics", "kind", "limit", "offset", "project", "status"])
 
 
 def test_listing_ordinary_request_still_succeeds(client):
@@ -677,6 +744,32 @@ def test_a_non_array_topics_value_is_excluded_from_the_vocabulary(client):
     assert r.json()["topics"]              # and the route still answers
 
 
+def test_topics_project_filter_narrows_the_vocabulary(client):
+    """`governance` lives only on `platform/specs/good-topics` — present in
+    the unfiltered vocabulary, present under `project=platform`, and absent
+    under `project=deck`, which carries no topic at all."""
+    unfiltered = {t["topic"] for t in
+                  client.get("/reference/topics", headers=_h()).json()["topics"]}
+    assert "governance" in unfiltered
+
+    platform = {t["topic"] for t in client.get(
+        "/reference/topics", params={"project": "platform"},
+        headers=_h()).json()["topics"]}
+    assert "governance" in platform
+
+    deck = client.get("/reference/topics", params={"project": "deck"},
+                      headers=_h()).json()
+    assert deck["topics"] == []
+
+
+def test_an_empty_topics_project_is_ignored_like_an_empty_project_elsewhere(
+        client):
+    unfiltered = client.get("/reference/topics", headers=_h()).json()
+    empty = client.get("/reference/topics", params={"project": ""},
+                       headers=_h()).json()
+    assert empty == unfiltered
+
+
 # --- status: the sentinel, the refusal, and the vocabulary ---------------------
 
 
@@ -687,7 +780,8 @@ def test_status_all_returns_every_status(client):
     a status added later is then dropped silently with no cheaper check
     available to notice (issue_01M1MWRXAZ5NRH10NP6Z9MBH0C)."""
     got = set(_ids(_list(client, status=reference.STATUS_ALL, limit=100)))
-    assert got == {d[0] for d in DOCS} | {d[0] for d in RAW_AUDIENCE_DOCS}
+    assert got == ({d[0] for d in DOCS} | {d[0] for d in RAW_AUDIENCE_DOCS}
+                   | {d[0] for d in APPLIES_TO_ESCAPE_DOCS})
 
 
 def test_status_all_reaches_what_the_default_excludes(client):
@@ -701,7 +795,8 @@ def test_status_all_reports_the_whole_corpus_as_total(client):
     """`total` follows the filter, which is the reason the sentinel exists —
     under `all` it is the corpus count a caller could not otherwise get."""
     r = _list(client, status=reference.STATUS_ALL)
-    assert r.json()["total"] == len(DOCS) + len(RAW_AUDIENCE_DOCS)
+    assert r.json()["total"] == (
+        len(DOCS) + len(RAW_AUDIENCE_DOCS) + len(APPLIES_TO_ESCAPE_DOCS))
 
 
 @pytest.mark.parametrize("bad", ["retired", "ALL", "current,draft", "*", ""])

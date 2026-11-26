@@ -34,6 +34,8 @@ retired now that the shadow period is over.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import datetime as _dt
 import math
 import os
@@ -44,11 +46,14 @@ import re
 import signal
 import sqlite3
 import sys
+import tempfile
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from starlette.concurrency import run_in_threadpool
+from starlette.routing import Match
 from starlette.types import ASGIApp, Receive, Scope, Send
 from fastapi.responses import JSONResponse, PlainTextResponse
 
@@ -61,7 +66,9 @@ import ci_tracked
 import credential_binding
 import crew_profiles
 import crew_registry
+import depository
 import identity
+import item_act
 import lease
 import librarian_metrics
 import library_cards
@@ -70,6 +77,7 @@ import machine_registry
 import merge_admission
 import mtls
 import operator_marker
+import person_save
 import project_registry
 import projects
 import profile_sync
@@ -77,6 +85,7 @@ import protocol
 import reference
 import reference_admission
 import reference_checkout
+import reference_sync
 import refusals
 import runs
 import signing_registry
@@ -501,8 +510,25 @@ async def lifespan(_: FastAPI):
                     "flag)" if ignored_env is not None else "")
     print(f"library: merge admission {merge_admission_line}{ignored_note}",
           file=sys.stderr)
+    # `_depository_state_check_bounded`, not a bare `_depository_state_check()`:
+    # this is also the depository check's first run, seeding `_depository_
+    # cache` before `_depository_refresh_loop` starts and before any
+    # request can arrive — `_semantic_search_readiness`'s own reason, just
+    # above — and it must not hang startup on a hung SMB `stat` any more
+    # than `_depository_refresh_loop` hangs on one (archives-depository.md
+    # §3). A timeout leaves `_depository_state_check` having written
+    # nothing, so this seeds the cache itself with the same state a
+    # hung device already reports once reached: `DEPOSITORY_STATE_UNREACHABLE`.
+    global _depository_cache
+    depository_state = await _depository_state_check_bounded()
+    if depository_state is None:
+        depository_state = DEPOSITORY_STATE_UNREACHABLE
+        checked_at = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        _depository_cache = (checked_at, depository_state)
+    print(f"library: depository {depository_state}", file=sys.stderr)
     watcher = asyncio.create_task(_restart_watcher())
     readiness_refresher = asyncio.create_task(_readiness_refresh_loop())
+    depository_refresher = asyncio.create_task(_depository_refresh_loop())
     try:
         yield
     finally:
@@ -513,12 +539,17 @@ async def lifespan(_: FastAPI):
         # way.
         watcher.cancel()
         readiness_refresher.cancel()
+        depository_refresher.cancel()
         try:
             await watcher
         except asyncio.CancelledError:
             pass
         try:
             await readiness_refresher
+        except asyncio.CancelledError:
+            pass
+        try:
+            await depository_refresher
         except asyncio.CancelledError:
             pass
 
@@ -914,10 +945,11 @@ async def negotiate_version(request: Request, call_next):
     """
     if request.url.path == "/health":
         return await call_next(request)
-    version, err = protocol.negotiate(request.headers.get(protocol.HEADER))
+    version, minor, err = protocol.negotiate(request.headers.get(protocol.HEADER))
     if err:
         return JSONResponse(err, status_code=400)
     request.state.protocol_version = version
+    request.state.protocol_minor = minor
     response = await call_next(request)
     # Answer with the version served, so a client can assert on it rather than
     # assuming its request header was honoured.
@@ -998,6 +1030,111 @@ async def refuse_during_quiesce(request: Request, call_next):
         _IN_FLIGHT -= 1
 
 
+# **ONE LITERAL SET, NAMED HERE AND NOWHERE ELSE** — every `(method, route
+# template)` pair a `reader` credential may reach (library epic E46,
+# contract §2.9: "a reader reaches these routes and no others"). A route
+# added to the app later is refused to a reader unless its pair is added
+# here too; that is what makes the wall below closed by construction
+# rather than by whoever remembers to decorate the new route.
+#
+# **THE TEMPLATE, NOT A HAND-SIMPLIFIED SPELLING** — `/reference/documents/
+# {doc_id:path}` carries its path converter because that is the literal
+# string `@app.get` was called with and therefore what `Route.path` holds;
+# `_matched_route_template` below compares against that, not against the
+# contract's prose rendering of the same route.
+#
+# **`/health` IS LISTED BECAUSE IT ANSWERS A CALLER WITH NO CREDENTIAL.**
+# Refusing a reader there would answer a probe that sends a reader's token
+# 403 where the same probe sending nothing gets 200 (knowledge#1313 round 5).
+READER_ROUTES: frozenset[tuple[str, str]] = frozenset({
+    ("GET", "/health"),
+    ("GET", "/whoami"),
+    ("GET", "/whoami/capabilities"),
+    ("GET", "/items"),
+    ("GET", "/items/{item_id}"),
+    ("GET", "/courses"),
+    ("GET", "/courses/{course_id}"),
+    ("GET", "/signals"),
+    ("GET", "/signals/search"),
+    ("GET", "/signals/facets"),
+    ("GET", "/signals/{signal_id}"),
+    ("GET", "/signals/{signal_id}/blob"),
+    ("GET", "/reference/documents"),
+    ("GET", "/reference/documents/{doc_id:path}"),
+    ("GET", "/reference/search"),
+    ("GET", "/reference/history"),
+    ("GET", "/reference/topics"),
+})
+
+
+def _matched_route_template(request: Request) -> str | None:
+    """The `path` of the route `request.scope` will dispatch to, by running
+    the same `Route.matches` call Starlette's own router runs when it
+    actually routes the request — never a prefix test on `request.url.
+    path`, which a crafted path such as `/items/x/../leases` or a trailing
+    slash can disagree with: neither matches `/items/{item_id}`'s compiled
+    regex (it anchors to exactly one more path segment), so the real
+    router answers both with its ordinary 404 or a slash redirect, and a
+    prefix test that called either "under `/items`" would be wrong about
+    what actually runs.
+
+    `None` when nothing matches — a 404 (or a method the matched path
+    carries no route for, a 405) either way, for every identity, and not
+    this wall's call to make: the contract's allow-list is pairs drawn
+    from routes the app actually defines, not from fictional
+    method-and-path combinations.
+    """
+    for route in request.app.routes:
+        match, _ = route.matches(request.scope)
+        if match == Match.FULL:
+            return route.path
+    return None
+
+
+@app.middleware("http")
+async def refuse_reader_outside_its_routes(request: Request, call_next):
+    """A `reader` credential reaches only `READER_ROUTES`; every other
+    route, whatever its method, is refused 403 with error `"reader-route"`,
+    naming no capability — before any handler runs and before the project
+    registry is ever read (contract §2.9).
+
+    **THE ONE PLACE THIS CHECK RUNS.** `ROLE_CAPS["reader"]`'s own four
+    capabilities still gate what a reader's request may read once it
+    arrives; they do not say which specific routes among those a broader
+    capability would otherwise reach are the ones a reader may use. This
+    middleware is what answers that, once, for every request — which is
+    what makes a route added next month closed by construction rather than
+    open until someone remembers to decorate it.
+
+    **MATCHED BEFORE THE BLACK-BOX REGISTRY IS EVER READ.** An unlisted
+    route is refused on the strength of its matched template alone, so the
+    503 a listed route's own handler can still answer when the registry is
+    unreadable (`_reader_black_box_names`) never applies to a route this
+    wall has already refused — the registry is never opened for it.
+
+    **`_identify` RAISING `CredentialStoreError` IS NOT THIS WALL'S CALL
+    TO ANSWER.** `@app.exception_handler(identity.CredentialStoreError)`
+    only ever sees an exception raised from inside `call_next` — this
+    middleware sits closer to the router than `ExceptionMiddleware` does,
+    so an exception raised here instead, before `call_next`, would escape
+    that handler and surface as a bare 500. Catching it here and passing
+    the request on unchanged is what lets the route's own `_identify` call
+    raise the same error from inside `call_next`, where the registered
+    handler answers its usual 503 — for every kind, since a broken client
+    store fails every `_identify` call the same way before this wall could
+    ever tell a reader apart from anything else.
+    """
+    try:
+        ident, err = _identify(request)
+    except identity.CredentialStoreError:
+        return await call_next(request)
+    if err is None and ident is not None and ident.kind == "reader":
+        template = _matched_route_template(request)
+        if template is not None and (request.method, template) not in READER_ROUTES:
+            return refusals.refuse(403, "reader-route")
+    return await call_next(request)
+
+
 # **ALL THREE SCOPED TO THE MUTUAL-TLS LISTENER, AND ALL THREE INSIDE THE
 # BODY CAP.** `machine_identity.MachineIdentityGate`, `credential_binding.
 # CredentialBindingGate` and `RequestDeadline` each check `mtls.
@@ -1043,9 +1180,44 @@ app.add_middleware(RequestBodySizeLimit, max_bytes=store.MAX_REQUEST_BYTES)
 
 def _identify(request: Request):
     """(identity, None) or (None, refusal)."""
-    ident = identity.resolve(request.headers.get("Authorization"))
+    authorization = request.headers.get("Authorization")
+    # **THE MACHINE IS RESOLVED HERE, AND ONLY FOR A CARD-SHAPED TOKEN, AND
+    # `identity.resolve` IS CALLED WITHOUT THE NEW KEYWORD FOR EVERY OTHER
+    # REQUEST** (library/specs/library-card-credential-and-revocation-plan
+    # §2). A card is accepted only from the machine that redeemed it, and
+    # `identity.resolve` has no `Request` of its own to read a peer
+    # certificate off. Reading `machine_identity.resolve_machine` straight
+    # off the scope's extension, the way `credential_binding.
+    # redemption_machine` does, means this check does not rest on
+    # `MachineIdentityGate` having already run — the plain listener carries
+    # no such extension, so `machine` stays `None` there and the card is
+    # refused. Passing `machine=` only on this branch, rather than always
+    # passing `machine=None` on every other call, keeps `identity.resolve`'s
+    # call shape unchanged for every credential that isn't a card.
+    if (authorization and authorization.startswith("Bearer ")
+            and authorization[len("Bearer "):].strip().startswith(
+                credential_binding.CARD_PREFIX)):
+        machine = machine_identity.resolve_machine(
+            request.scope.get("extensions", {}).get(mtls.EXTENSION_KEY))
+        ident = identity.resolve(authorization, machine=machine)
+    else:
+        ident = identity.resolve(authorization)
     if ident is None:
         return None, refusals.unauthorized()
+    # **THE ITEM SCOPE IS ENFORCED HERE, ONCE, SO NO WRITE ROUTE UNDER
+    # `/items/{item_id}` HAS TO CARRY ITS OWN CHECK** (plan §3). A GET is
+    # never scoped to one item this way — `item.read` reaches the card's
+    # whole product, the ordinary way every other role's `item.read` does —
+    # so only a non-GET method whose path names a different `item_id` than
+    # the card's own is refused here. Every route the role reaches for a
+    # write names `item_id` in its path, so a route added next month is
+    # covered without this function changing again.
+    if (ident.kind == "library_card" and request.method != "GET"
+            and request.path_params.get("item_id") not in (None, ident.item_id)):
+        return None, refusals.refuse(
+            403, "this identity lacks 'item.claim', 'item.resolve' and "
+                 "'item.comment' outside its own item",
+            hint="this library card carries one work item")
     return ident, None
 
 
@@ -1075,7 +1247,8 @@ def _page(request: Request) -> tuple[int, int, JSONResponse | None]:
     return min(limit, MAX_PAGE), offset, None
 
 
-def _reject_unknown_params(request: Request, allowed: set[str]) -> JSONResponse | None:
+def _reject_unknown_params(request: Request, allowed: set[str], *,
+                          minor_locked: dict[str, str] | None = None) -> JSONResponse | None:
     """400 when the query string carries a name this route does not read,
     naming it and listing what the route DOES read — the unknown-NAME
     counterpart to `order`'s own unknown-VALUE refusal below
@@ -1094,15 +1267,27 @@ def _reject_unknown_params(request: Request, allowed: set[str]) -> JSONResponse 
     `allowed` is each route's own exact set, named at the call site rather
     than inferred, so this cannot drift onto a column it does not actually
     read the way a shared whitelist could.
+
+    **`minor_locked` names, for a parameter this negotiated minor does not
+    yet allow, which minor serves it** — `{"archived": "Library-Protocol:
+    1.1"}` for `GET /signals` and `/signals/facets` (contract §3.8), so a
+    caller at 1.0 sending `archived` gets this same unrecognised-parameter
+    400 rather than a different shape, with a hint naming the minor that
+    would accept it instead of a dead end.
     """
     unknown = sorted(set(request.query_params.keys()) - allowed)
     if not unknown:
         return None
+    hint = ("a parameter this route does not read is refused rather than "
+            "ignored, so a dropped filter cannot silently widen the result")
+    if minor_locked:
+        named = [f"{p} is served at {minor_locked[p]}"
+                for p in unknown if p in minor_locked]
+        if named:
+            hint = f"{hint}; {'; '.join(named)}"
     return refusals.refuse(
         400, f"unrecognised query parameter: {', '.join(unknown)}",
-        hint="a parameter this route does not read is refused rather than "
-             "ignored, so a dropped filter cannot silently widen the result",
-        unknown=unknown, supported=sorted(allowed))
+        hint=hint, unknown=unknown, supported=sorted(allowed))
 
 
 # The one order a cursor can resume, named once because MINTING a cursor and
@@ -1420,6 +1605,198 @@ def _scope_predicate(ident: identity.Identity):
     return lambda product: identity.in_scope(ident, product)
 
 
+# --- The `reader` credential's black-box wall (library epic E46,
+# issue_01M7EA621HHHRG8PJ10G798FXF) --------------------------------------
+
+
+async def _black_box_names() -> frozenset[str] | None:
+    """The one definition of a black-box crew: every private repo, every
+    private crew's own names, and every crew that registered itself as a
+    black box. `create_signal`'s own write-side gate and
+    `_refuse_unbookable_product` each checked this union separately before
+    this existed; both now call this instead of re-deriving it. `None` when
+    the registry could not be read, so a caller asking "is this one a
+    black box" fails closed rather than guessing from whichever half it
+    could read.
+    """
+    private = await run_in_threadpool(projects.private_repos)
+    crew_names = await run_in_threadpool(projects.private_crew_names)
+    if private is None or crew_names is None:
+        return None
+    registered = await run_in_threadpool(store.black_box_registration_crews)
+    return private | crew_names | registered
+
+
+async def _reader_black_box_names(
+        ident: identity.Identity) -> tuple[frozenset[str], JSONResponse | None]:
+    """The black-box set, for a `reader` credential alone. `identity.
+    ROLE_CAPS["reader"]`'s own comment states the rule this answers: a
+    reader's `"*"` scope covers every product outside the black-box set,
+    where every other role's `"*"` still covers everything, exactly as
+    today. `(frozenset(), None)` for any other kind, so a caller can AND
+    `_reader_signal_wall`'s clause into its query unconditionally rather
+    than branching on `ident.kind` itself.
+
+    **REFUSES THE WHOLE REQUEST (503) RATHER THAN FILTERING SILENTLY WHEN
+    THE REGISTRY CANNOT BE READ.** `_private_handoff` and
+    `_is_black_box_product` below invert that trade deliberately, hiding
+    every row of the kind they cannot clear rather than refusing the
+    caller outright — safe there because the ordinary caller they protect
+    still gets a page, only a narrower one. A reader's visibility to a
+    black-box crew IS this wall's entire job, so hiding everything would
+    still be serving the request on a registry this function cannot vouch
+    for; the specification calls for a refusal instead.
+    """
+    if ident.kind != "reader":
+        return frozenset(), None
+    names = await _black_box_names()
+    if names is None:
+        return frozenset(), refusals.refuse(
+            503, "the project registry could not be read, so a black-box "
+                 "crew cannot be told apart from an ordinary one, and this "
+                 "reader's request is refused rather than served unfiltered",
+            hint="retry once the registry at the configured path is "
+                 "readable again")
+    return names, None
+
+
+def _cross_item_in_scope(ident: identity.Identity, black_box: frozenset[str]):
+    """`_scope_predicate`, additionally refusing a black-box crew's product
+    — the `in_scope` a reader-reachable route must pass wherever it
+    resolves ANOTHER item by id rather than the row the route itself
+    scoped: `store.prerequisite_status(es)`'s referenced item, on `GET
+    /items`, `GET /items/{item_id}` and `GET /courses/{course_id}`.
+
+    **A prerequisite is deliberately cross-product** (`_validate_prerequisites`
+    enforces only `in_scope` on the target, never same-product, unlike
+    `_validate_parent`), so the listing's own black-box wall on the row
+    being rendered never reaches the item it names as a prerequisite —
+    this predicate is the one place that closes that gap, rather than each
+    call site re-deriving it. `black_box` is empty for every kind but
+    `reader`, so this is `_scope_predicate(ident)` unchanged for them.
+
+    **TESTS A PRODUCT BOTH AS WRITTEN AND AS THE SLUG THE REGISTRY RESOLVES
+    IT TO**, through `_is_black_box_product` — the same resolution a
+    signal's `product` and a document's `project` already get. `create_
+    item` and `_do_move_product` do resolve `issue_items.product` through
+    `projects.resolve()` on every write, but a live-vault check (`library
+    epic E46, round 3 on PR #378`) found 125 of 3,669 rows carrying a
+    product that is not its canonical slug — write-time canonicalization
+    closes the gap going forward, not for a row written before it existed
+    or carried over by `migrate.py`. Testing only the written spelling
+    would let such a row's alias slip past a black-box set that lists the
+    crew's canonical slug.
+    """
+    in_scope = _scope_predicate(ident)
+    if not black_box:
+        return in_scope
+    return lambda product: in_scope(product) and not _is_black_box_product(
+        product, black_box)
+
+
+def _cross_item_scope_clause(ident: identity.Identity,
+                             black_box: frozenset[str]) -> tuple[str, list]:
+    """`_scope_clause`, additionally walled against a black-box crew's
+    product for a `reader` — `store.related_items_for_epic`'s own scope on
+    `GET /items/{item_id}`.
+
+    **An epic relation is deliberately cross-product** (`get_epic_for_
+    relation`'s own comment: "this relation is the carrier for exactly the
+    case [cross-product] refusal leaves unmet"), so a related item is not
+    caught by the black-box check already run on the epic row itself —
+    `_scope_clause` alone, which `epic_progress`'s `parent_id` children
+    also receive, is not enough here the way it is there: a `parent_id`
+    edge is always same-product (`_do_move_product` moves a subtree
+    whole), an epic relation is not.
+
+    **THE WALL HALF IS `_reader_signal_wall`, NOT A LITERAL `product`
+    COLUMN TEST** — `_cross_item_in_scope`'s own docstring records why a
+    plain casefolded match against the written value isn't enough. The
+    caller must register `is_reader_black_box_product` on `conn` first
+    (`_register_reader_signal_wall`), the same pairing every other caller
+    of `_reader_signal_wall` already makes.
+    """
+    scope, scope_params = _scope_clause(ident)
+    return scope + _reader_signal_wall(black_box), scope_params
+
+
+def _is_black_box_product(product: str | None, black_box: frozenset[str]) -> bool:
+    """Whether `product` names a crew in `black_box`, resolved the same way
+    `create_signal`'s own write-side gate resolves it: both the raw,
+    caller-supplied spelling and its canonical registry slug, casefolded.
+    Used for every column a reader's black-box wall reaches —
+    `signals.product` and `docs.project` are never canonicalized at write
+    time (`create_signal`'s own comment: "the stored row keeps whatever it
+    sent"); `issue_items.product` and `courses.product` are canonicalized
+    on every write today, but a live-vault check found rows predating that
+    guarantee (`_cross_item_in_scope`'s own docstring), so the same
+    resolution applies to them too rather than trusting the write path
+    alone."""
+    if not product:
+        return False
+    names = {product.strip().casefold()}
+    resolved = projects.resolve(product)
+    if resolved:
+        names.add(resolved.strip().casefold())
+    return bool(names & black_box)
+
+
+def _register_reader_signal_wall(conn: sqlite3.Connection,
+                                 black_box: frozenset[str]) -> None:
+    """Binds `is_reader_black_box_product(product)` on this one connection to
+    the `black_box` set already fetched for this request.
+
+    **A PER-CONNECTION OVERRIDE, NOT `store.register_connection_function`.**
+    That registry's functions take no per-request state, so a function
+    registered there would have to call `store.black_box_registration_crews()`
+    itself — opening a fresh database connection on every row the query
+    evaluates, where this request already paid that cost once, in
+    `_black_box_names`. A no-op when `black_box` is empty, so a caller does
+    not need to guard the call.
+    """
+    if black_box:
+        conn.create_function(
+            "is_reader_black_box_product", 1,
+            lambda product: _is_black_box_product(product, black_box))
+
+
+def _reader_signal_wall(black_box: frozenset[str], alias: str = "") -> str:
+    """The SQL clause pairing `_register_reader_signal_wall` — call that on
+    the connection this clause's query will run against before executing
+    it, or the function name below will not resolve."""
+    if not black_box:
+        return ""
+    q = f"{alias}." if alias else ""
+    return f" AND NOT is_reader_black_box_product({q}product)"
+
+
+def _register_reader_reference_wall(conn: sqlite3.Connection,
+                                    black_box: frozenset[str]) -> None:
+    """Binds `is_reader_black_box_project(project)` on this one connection —
+    the Reference Room counterpart of `_register_reader_signal_wall`,
+    for the same reason (contract §2.9's 2026-11 correction): `docs.
+    project` is the knowledge repository's own `projects/<project>/` path
+    segment, and that segment can itself be an alias or a repository name
+    the registry resolves to a crew slug rather than the slug itself — the
+    first build tested it as written only. A no-op when `black_box` is
+    empty.
+    """
+    if black_box:
+        conn.create_function(
+            "is_reader_black_box_project", 1,
+            lambda project: _is_black_box_product(project, black_box))
+
+
+def _reader_reference_wall(black_box: frozenset[str], alias: str = "") -> str:
+    """The SQL clause pairing `_register_reader_reference_wall` — call that
+    on the connection this clause's query will run against before
+    executing it, or the function name below will not resolve."""
+    if not black_box:
+        return ""
+    q = f"{alias}." if alias else ""
+    return f" AND NOT is_reader_black_box_project({q}project)"
+
+
 def _since_clause(request: Request):
     """`(clause, params, None)` for `since`, the ISO-8601 lower bound on
     `produced_at` that `GET /signals` and `GET /signals/facets` both take, or
@@ -1452,7 +1829,8 @@ def _since_clause(request: Request):
 
 
 def _signal_filters(request: Request, where: str, params: list,
-                    ident: identity.Identity) -> tuple[str, list]:
+                    ident: identity.Identity,
+                    black_box: frozenset[str]) -> tuple[str, list]:
     """The `kind`, `source`, `stream`, `product`, `repo` and `unreferenced_by`
     filters `GET /signals` and `GET /signals/facets` both apply, so the two
     cannot drift the way the customer wall's five independent `== "customer"`
@@ -1542,10 +1920,19 @@ def _signal_filters(request: Request, where: str, params: list,
         # `?kind=X&unreferenced_by=post_draft` without it would let a draft
         # the caller cannot read count as a referencing row, the identical
         # leak through a different `ref.kind`.
+        #
+        # **THE READER'S BLACK-BOX WALL BELONGS HERE FOR THE SAME REASON**
+        # (library epic E46, security-reviewer round 1 on PR #378):
+        # `?kind=X&unreferenced_by=Y` without it would let a black-box
+        # crew's signal count as a referencing row, the identical leak
+        # through a `ref.product` a reader may not see rather than a
+        # `ref.kind` it may not see. A no-op when `black_box` is empty, the
+        # same as every other call site of `_reader_signal_wall`.
         ref_scope, ref_scope_params = _scope_clause(ident, "ref")
         ref_wall, ref_wall_params = _customer_wall(ident, "ref")
         ref_handoff, ref_handoff_params = _handoff_wall("ref")
         ref_post_draft, ref_post_draft_params = _post_draft_wall(ident, "ref")
+        ref_black_box = _reader_signal_wall(black_box, "ref")
         # **`CASE WHEN` RATHER THAN `json_valid(...) AND EXISTS(...)`**, which is
         # the third site in this file to need the rule and the second to state
         # it. `json_each` over an unparseable blob aborts the whole statement
@@ -1579,11 +1966,29 @@ def _signal_filters(request: Request, where: str, params: list,
         # **THE HANDOFF WALL APPLIES TO BOTH TIERS OF THE REF SIDE TOO**: a
         # cold `handoff` row for a private product must not count as a
         # referencing row any more than a hot one may. The post-draft wall
-        # applies to both tiers the same way.
-        ref_source = store.signals_source()
+        # applies to both tiers the same way, and so does the reader's
+        # black-box wall: `is_reader_black_box_product` is registered on the
+        # caller's connection before this query runs (every call site below
+        # already does so, for the outer wall this same function applies),
+        # and it is a plain SQL function with no table affinity, so it
+        # resolves `ref.product` from either tier exactly as it resolves
+        # the outer query's.
+        #
+        # **THE CATALOGUE ARM COUNTS TOO, WHEN IT EXISTS** (archives-
+        # depository.md §3, Depository slice 3): an archived decision must
+        # still retire the proposal it points at, exactly as a cold one
+        # does — the outer query's own `archived` setting is irrelevant
+        # to this check, which asks only whether SOME referencing row
+        # exists anywhere. `depository_catalogue_exists` is a single
+        # indexed lookup, run here rather than assumed, because this
+        # function builds SQL with no connection of its own to check
+        # against — on a real, migrated database it is always `True`; only
+        # a hand-rolled test schema predating M1 can make it `False`.
+        ref_source = store.signals_source(
+            include_archived=store.depository_catalogue_exists())
         where += (f" AND NOT EXISTS (SELECT 1 FROM {ref_source} AS ref "
                   f"WHERE ref.kind = ?{ref_scope}{ref_wall}{ref_handoff}"
-                  f"{ref_post_draft} "
+                  f"{ref_post_draft}{ref_black_box} "
                   "AND (CASE WHEN json_valid(ref.refs) "
                   "THEN EXISTS (SELECT 1 FROM json_each(ref.refs) "
                   "WHERE json_each.value = signals.id) ELSE 0 END))")
@@ -1804,6 +2209,147 @@ async def _readiness_refresh_loop() -> None:
                   f"{type(exc).__name__} — continuing", file=sys.stderr)
 
 
+# --- the Archives Depository's `/health` field (archives-depository.md §3) ---
+#
+# Modelled on `_readiness_refresh_loop` and `_readiness_cache` directly
+# above: `health()` must never recompute on the caller's own request, and a
+# hung SMB `stat` on an unreachable NAS share must not hang it either, so
+# the check runs off the request path on its own cadence, bounded by its own
+# timeout, and `health()` only ever reads whatever it last left behind.
+
+DEPOSITORY_STATE_UNCONFIGURED = "unconfigured"
+DEPOSITORY_STATE_REACHABLE = "reachable"
+DEPOSITORY_STATE_UNREACHABLE = "unreachable"
+DEPOSITORY_STATE_FULL = "full"
+
+# Reused from the readiness loop rather than a second, unmotivated cadence —
+# "modelled on `_readiness_refresh_loop`" (archives-depository.md §3) means
+# the same cadence, not merely the same shape.
+_DEPOSITORY_TTL_SECONDS = _READINESS_TTL_SECONDS
+
+# The plan's own figure (archives-depository.md §3: "checking in a thread
+# with a 5-second timeout, because a hung SMB stat must not hang /health").
+_DEPOSITORY_CHECK_TIMEOUT_SECONDS = 5.0
+
+_depository_cache: tuple[str, str] | None = None
+
+
+def _compute_depository_state() -> str:
+    """`unconfigured`, `reachable`, `unreachable` or `full`, computed fresh
+    — never cached itself; `_depository_state_check` below is what caches
+    it. Must never raise, matching `_semantic_search_readiness`'s own
+    contract for the same reason: a liveness probe's own check must not be
+    what takes it down.
+
+    **Unconfigured** when any of the three required environment variables
+    is unset (`store._depository_env`), never a reason to refuse to serve
+    (archives-depository.md slice 3). **Unreachable** when the device has
+    no registered id to check the marker against yet — true until the
+    mover (slice 5) registers one, or a test fixture stands in for it —
+    or when `depository.DeviceDir.reachable` itself answers no. **Full**
+    reuses `depository.MAX_VOLUME_PLAINTEXT_BYTES`, the one volume-size
+    figure this build defines (§2's cap), as the conservative "is there
+    room for the largest volume this format allows" check — this module
+    has no mover and so no actual volume size to check against.
+    """
+    env = store._depository_env()
+    if env is None:
+        return DEPOSITORY_STATE_UNCONFIGURED
+    device_dir, _key_file, _cache_dir, _cache_bytes = env
+    try:
+        conn = store.connect()
+        try:
+            state_row = conn.execute(
+                "SELECT value FROM depository_state WHERE key = ?",
+                (store.DEPOSITORY_ID_STATE_KEY,)).fetchone()
+        finally:
+            conn.close()
+        if state_row is None:
+            return DEPOSITORY_STATE_UNREACHABLE
+        device = depository.DeviceDir(device_dir)
+        if not device.reachable(state_row["value"]):
+            return DEPOSITORY_STATE_UNREACHABLE
+        if device.full(depository.MAX_VOLUME_PLAINTEXT_BYTES):
+            return DEPOSITORY_STATE_FULL
+    except Exception as exc:  # noqa: BLE001 — health must never fail
+        print(f"library: depository state check raised "
+              f"{type(exc).__name__}: {exc} — treating as unreachable",
+              file=sys.stderr)
+        return DEPOSITORY_STATE_UNREACHABLE
+    return DEPOSITORY_STATE_REACHABLE
+
+
+def _depository_state_check() -> str:
+    """Recompute the depository state and rebind `_depository_cache` to
+    it, stamped with the wall-clock time of this check in `_iso`'s own
+    shape — `_semantic_search_readiness`'s own pattern, for the same
+    reasons: called from `_depository_refresh_loop` on its cadence and
+    once from `lifespan` to seed the cache, never from `health()` itself."""
+    global _depository_cache
+    state = _compute_depository_state()
+    checked_at = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _depository_cache = (checked_at, state)
+    return state
+
+
+def _depository_snapshot() -> tuple[str, str | None]:
+    """`(state, checked_at)` for `/health`'s own `depository` field — a
+    pure read of `_depository_cache`, no I/O, safe to call directly on the
+    event loop. `(unconfigured, None)` before the cache is ever seeded —
+    the same default `_compute_depository_state` gives an unset
+    environment — for a caller, like a bare `TestClient`, that never ran
+    `lifespan`."""
+    cache = _depository_cache
+    if cache is None:
+        return DEPOSITORY_STATE_UNCONFIGURED, None
+    checked_at, state = cache
+    return state, checked_at
+
+
+async def _depository_state_check_bounded() -> str | None:
+    """`_depository_state_check`, off the event loop and bounded at
+    `_DEPOSITORY_CHECK_TIMEOUT_SECONDS` so a hung SMB `stat` bounds only
+    the caller, never the loop itself (archives-depository.md §3) —
+    shared by `lifespan`'s seed call and `_depository_refresh_loop`'s own
+    cadence, the two callers that run this off-loop. Returns `None` on a
+    timeout, having already logged it; the caller decides what a timeout
+    means for its own cache.
+    """
+    try:
+        return await asyncio.wait_for(
+            run_in_threadpool(_depository_state_check),
+            timeout=_DEPOSITORY_CHECK_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        print(f"library: depository state check exceeded "
+              f"{_DEPOSITORY_CHECK_TIMEOUT_SECONDS}s — continuing",
+              file=sys.stderr)
+        return None
+
+
+async def _depository_refresh_loop() -> None:
+    """Recompute depository state on `_DEPOSITORY_TTL_SECONDS` cadence,
+    through `_depository_state_check_bounded` so a hung SMB `stat` on an
+    unreachable share delays only this loop's own next tick, never
+    `/health` itself. On a timeout the cache simply keeps whatever it
+    last held — the loop has not learned anything changed, so it reports
+    nothing changed, and tries again next cycle.
+
+    Sleeps before its first check for `_readiness_refresh_loop`'s own
+    reason: `lifespan` performs the first check directly, before any
+    request can arrive. Must never die, matching that loop's own
+    contract — `_compute_depository_state` already converts a raised
+    exception into `unreachable` rather than propagating, so this catches
+    only a bug reaching the loop despite that contract.
+    """
+    while True:
+        await asyncio.sleep(_DEPOSITORY_TTL_SECONDS)
+        try:
+            await _depository_state_check_bounded()
+        except Exception as exc:  # noqa: BLE001 — this loop must never die
+            print(f"library: depository refresh loop raised "
+                  f"{type(exc).__name__} — continuing", file=sys.stderr)
+
+
 @app.get("/health")
 async def health(request: Request):
     """Liveness, the protocol versions this build serves, and whether semantic
@@ -1877,13 +2423,25 @@ async def health(request: Request):
     check. This route now follows the precedent it cites: the boolean is public,
     the reason goes to the log, and `_semantic_search_readiness` prints it there
     when the background refresh finds the service not ready.
+
+    **`depository` reports the Archives Depository's device, from memory
+    like `semantic_search` above, never recomputed here** (archives-
+    depository.md §3, Depository slice 3). `state` is one of
+    `unconfigured`, `reachable`, `unreachable` or `full` — see
+    `_compute_depository_state`. Always 200 in every state: `unconfigured`
+    and `unreachable` are the normal state of this field before slice 0's
+    device exists and before slice 5's mover has ever registered one, not
+    a reason to fail a liveness probe. `checked_at` is `null` before the
+    background refresh has ever completed.
     """
     if (err := _reject_unknown_params(request, set())):
         return err
     ready, _ = _readiness_snapshot()
     semantic_search = {"ready": ready}
     body = {"status": "ok", "protocol": {"current": protocol.CURRENT,
-                                         "supported": list(protocol.SUPPORTED)},
+                                         "supported": list(protocol.SUPPORTED),
+                                         "minor": {str(m): n for m, n
+                                                   in protocol.MINOR.items()}},
             "semantic_search": semantic_search}
     # **Absent rather than null when it cannot be resolved.** A `commit: null`
     # invites a client to render "unknown" as though it were an answer; an absent
@@ -1900,6 +2458,14 @@ async def health(request: Request):
     # From memory, never the vault — see `_merge_admission_cache`'s own
     # comment for why this must never touch the threadpool.
     body["merge_admission"] = _merge_admission_cache
+    # From memory too, like `semantic_search.ready` above — never
+    # recomputed on this route's own request (archives-depository.md §3).
+    # Always present and always 200: `unconfigured` and `unreachable` are
+    # ordinary, expected states before slice 0 and slice 5 exist, not
+    # faults.
+    depository_state, depository_checked_at = _depository_snapshot()
+    body["depository"] = {"state": depository_state,
+                          "checked_at": depository_checked_at}
     return body
 
 
@@ -1937,6 +2503,14 @@ async def whoami(request: Request):
     with their OWN capabilities and conclude they had checked Orient's. That is the
     same wrong-answer-with-a-200 shape this route exists to remove, so it must not
     be reintroduced by the route itself.
+
+    **`crew` and `profile` are read straight off the resolved `Identity`,
+    null when it carries neither.** `crew` is the slug the credential's own
+    entry names (`identity.Identity.crew`), and `profile` is the bound
+    `<project>/<variant>` `_bound_scope_clause` narrows every `/reference/*`
+    read to (`identity.Identity.profile`) — a card's profile is the one its
+    slip was granted. Neither is computed here; both are the same fields
+    `resolve()` already set.
     """
     ident, err = _identify(request)
     if err:
@@ -1949,9 +2523,19 @@ async def whoami(request: Request):
                  "client that could enumerate grants is a client that can find "
                  "the widest one.",
             got=sorted(request.query_params.keys()))
+    # **`products` IS THE ENTRY'S OWN LIST, NOT THE NARROWED SCOPE** (§2.7):
+    # "products stays the entry's own list, so a client can tell its
+    # configured scope from the entity that narrows it." `ident.products`
+    # itself carries the narrowed set, since every scope helper reads it
+    # directly; `entry_products` is the pre-narrowing value, falling back to
+    # `products` for a credential `resolve()` found no entity for (and for
+    # any `Identity` built directly rather than through `resolve()`).
+    shown_products = (ident.entry_products if ident.entry_products is not None
+                      else ident.products)
     return {"actor": ident.actor, "kind": ident.kind,
-            "products": sorted(ident.products),
-            "capabilities": sorted(ident.caps)}
+            "products": sorted(shown_products),
+            "capabilities": sorted(ident.caps), "entity": ident.entity,
+            "crew": ident.crew, "profile": ident.profile}
 
 
 @app.get("/whoami/capabilities")
@@ -2036,10 +2620,22 @@ async def list_items(request: Request):
     limit, offset, err = _page(request)
     if err:
         return err
+    black_box, err = await _reader_black_box_names(ident)
+    if err:
+        return err
     where, params = "WHERE 1 = 1", []
     scope, scope_params = _scope_clause(ident)
     where += scope
     params += scope_params
+    # A `reader` sees no black-box crew's item (library epic E46) — a no-op
+    # for every other kind, since `black_box` is empty for them. Resolved
+    # through `is_reader_black_box_product`, not a literal `product` match
+    # (library epic E46, round 3 on PR #378): `issue_items.product` is
+    # canonicalized on every write today, but a live-vault check found
+    # rows predating that guarantee — see `_cross_item_in_scope`'s
+    # docstring. `_register_reader_signal_wall` is called once the
+    # connection is open, below.
+    where += _reader_signal_wall(black_box)
     state = request.query_params.get("state")
     if state == store.ITEM_STATE_CLAIMABLE:
         # **`claimable` IS DERIVED, WHICH IS WHY MATCHING IT AGAINST THE COLUMN
@@ -2177,6 +2773,7 @@ async def list_items(request: Request):
         return err
     conn = store.connect()
     try:
+        _register_reader_signal_wall(conn, black_box)
         total = conn.execute(
             f"SELECT COUNT(*) FROM issue_items {where}", params).fetchone()[0]
         rows = conn.execute(
@@ -2187,8 +2784,10 @@ async def list_items(request: Request):
         # claimed row. The expiry lives on the lease, so a serialiser fetching it
         # itself is an N+1 on the busiest read route this service has.
         claims = lease.claim_statuses(conn, rows)
-        prereqs = store.prerequisite_statuses(conn, rows,
-                                              in_scope=_scope_predicate(ident))
+        # A reader sees `missing` rather than a black-box crew's prerequisite
+        # title and state, the same as a Course entry (library epic E46).
+        prereqs = store.prerequisite_statuses(
+            conn, rows, in_scope=_cross_item_in_scope(ident, black_box))
         epic_states = store.epic_states_of(conn, rows)
     finally:
         conn.close()
@@ -2294,8 +2893,12 @@ async def get_item(item_id: str, request: Request):
         return refusals.forbidden("item.read")
     if (err := _reject_unknown_params(request, set())):
         return err
+    black_box, err = await _reader_black_box_names(ident)
+    if err:
+        return err
     conn = store.connect()
     try:
+        _register_reader_signal_wall(conn, black_box)
         row = conn.execute(
             f"SELECT {store.ITEM_COLUMNS} FROM issue_items WHERE id = ?",
             [item_id]).fetchone()
@@ -2304,18 +2907,34 @@ async def get_item(item_id: str, request: Request):
         # caller could tell a real id from a made-up one by which refusal came
         # back. Checked before the thread is read, so a caller that may not see
         # the item does not cause its comments to be fetched either.
-        if row is None or not identity.in_scope(ident, row["product"]):
+        #
+        # **A BLACK-BOX CREW'S ITEM ANSWERS THE SAME 404, FOR A `reader`**
+        # (library epic E46) — `black_box` is empty for every other kind, so
+        # `_is_black_box_product` is never true for them. Resolved the same
+        # way a signal's `product` and a document's `project` are (library
+        # epic E46, round 3 on PR #378): `issue_items.product` is
+        # canonicalized on every write today, but a live-vault check found
+        # rows predating that guarantee — see `_cross_item_in_scope`'s
+        # docstring.
+        if (row is None or not identity.in_scope(ident, row["product"])
+                or _is_black_box_product(row["product"], black_box)):
             return refusals.not_found()
         claim = lease.claim_status(conn, row)
+        # A reader sees `missing` rather than a black-box crew's prerequisite
+        # title and state, the same as a Course entry (library epic E46).
         prerequisites = store.prerequisite_status(
-            conn, row, in_scope=_scope_predicate(ident))
+            conn, row, in_scope=_cross_item_in_scope(ident, black_box))
         epic_state = store.epic_state_of(conn, row)
         progress = None
         related_items = None
         if row["type"] == store.ITEM_TYPE_EPIC:
             # Reused rather than re-spelled: the same scope predicate `GET
             # /items` applies to its own listing, so a caller never learns a
-            # child count for a row it could not list.
+            # child count for a row it could not list. Safe to leave
+            # unwalled against the black-box set here: every child is
+            # reached by `parent_id`, which `_do_move_product` always moves
+            # as a whole subtree, so a `parent_id` edge is same-product by
+            # construction and this epic is already confirmed visible above.
             scope, scope_params = _scope_clause(ident)
             progress = store.epic_progress(
                 conn, item_id, row["state"],
@@ -2326,8 +2945,18 @@ async def get_item(item_id: str, request: Request):
             # `parent_id` — `progress["children"]` stays a `parent_id` count,
             # so an epic's reachability still answers the question it always
             # has (issue_01M1JSPH7DBHG0BZFPJPNNZGSC).
+            #
+            # **UNLIKE `progress`, THIS IS WALLED AGAINST THE READER'S
+            # BLACK-BOX SET** (library epic E46, round 2 on PR #378): an
+            # epic relation is deliberately cross-product
+            # (`get_epic_for_relation`'s own comment), so it has no
+            # same-product guarantee to lean on the way a `parent_id` child
+            # does.
+            related_scope, related_params = _cross_item_scope_clause(
+                ident, black_box)
             related_items = store.related_items_for_epic(
-                conn, item_id, scope_clause=scope, scope_params=scope_params)
+                conn, item_id, scope_clause=related_scope,
+                scope_params=related_params)
         comments = _thread(conn, item_id)
         events, elided = _item_history(conn, item_id)
     finally:
@@ -2665,10 +3294,22 @@ async def list_courses(request: Request):
     limit, offset, err = _page(request)
     if err:
         return err
+    black_box, err = await _reader_black_box_names(ident)
+    if err:
+        return err
     where, params = "WHERE 1 = 1", []
     scope, scope_params = _scope_clause(ident)
     where += scope
     params += scope_params
+    # A `reader` sees no black-box crew's Course (library epic E46) — a
+    # no-op for every other kind, since `black_box` is empty for them.
+    # Resolved through `is_reader_black_box_product`, the same reason `GET
+    # /items` is (library epic E46, round 3 on PR #378): `courses.product`
+    # is canonicalized on every write today, but that does not cover a row
+    # written before the guarantee existed — see `_cross_item_in_scope`'s
+    # docstring. `_register_reader_signal_wall` is called once the
+    # connection is open, below.
+    where += _reader_signal_wall(black_box)
     # `live` by default. A superseded Course is what a product USED to intend, and
     # returning it unasked would put a retired plan beside the current one with
     # nothing but a status field to tell them apart.
@@ -2688,6 +3329,7 @@ async def list_courses(request: Request):
         params.append(resolved_product or product)
     conn = store.connect()
     try:
+        _register_reader_signal_wall(conn, black_box)
         total = conn.execute(
             f"SELECT COUNT(*) FROM courses {where}", params).fetchone()[0]
         rows = conn.execute(
@@ -2799,11 +3441,22 @@ async def get_course(course_id: str, request: Request):
         return refusals.forbidden("course.read")
     if (err := _reject_unknown_params(request, set())):
         return err
+    black_box, err = await _reader_black_box_names(ident)
+    if err:
+        return err
     conn = store.connect()
     try:
+        _register_reader_signal_wall(conn, black_box)
         row = conn.execute(
             "SELECT * FROM courses WHERE id = ?", [course_id]).fetchone()
-        if row is None or not identity.in_scope(ident, row["product"]):
+        # A BLACK-BOX CREW'S COURSE ANSWERS THE SAME 404, FOR A `reader`
+        # (library epic E46) — `black_box` is empty for every other kind.
+        # Resolved the same way a signal's `product` is (library epic E46,
+        # round 3 on PR #378): `courses.product` is canonicalized on every
+        # write today, but a live-vault check found rows predating that
+        # guarantee — see `_cross_item_in_scope`'s docstring.
+        if (row is None or not identity.in_scope(ident, row["product"])
+                or _is_black_box_product(row["product"], black_box)):
             return refusals.not_found()
         course = store.course_dict(row)
         entries = course["entries"]
@@ -2820,18 +3473,32 @@ async def get_course(course_id: str, request: Request):
             # An entry filtered out this way reads as `missing` below, which is
             # the honest answer: the caller cannot see it, and saying so beats
             # both silently dropping it and disclosing it.
+            #
+            # **ALSO WALLED AGAINST THE READER'S BLACK-BOX SET** (library epic
+            # E46, security-reviewer round 1 on PR #378). An entry's own
+            # `product` can move to a black-box crew after it was added — a
+            # superseded Course is never pruned of the product it had when it
+            # was retired — while the Course's own `product` stays visible, so
+            # the Course-level check above does not reach it. A no-op when
+            # `black_box` is empty. Resolved through `is_reader_black_box_
+            # product`, not a literal match (round 3 on PR #378) — see
+            # `_cross_item_in_scope`'s docstring.
             placeholders = ",".join("?" * len(entries))
             scope, scope_params = _scope_clause(ident)
+            wall = _reader_signal_wall(black_box)
             for r in conn.execute(
                     f"SELECT {store.ITEM_COLUMNS} FROM issue_items "
-                    f"WHERE id IN ({placeholders}){scope}",
+                    f"WHERE id IN ({placeholders}){scope}{wall}",
                     [*entries, *scope_params]):
                 items[r["id"]] = r
         # BATCHED, like the item listing's — a Course resolves to a page of items
         # and one lease lookup per claimed entry is the same N+1.
         claims = lease.claim_statuses(conn, list(items.values()))
-        prereqs = store.prerequisite_statuses(conn, list(items.values()),
-                                              in_scope=_scope_predicate(ident))
+        # A reader sees `missing` rather than a black-box crew's prerequisite
+        # title and state, the same as a Course entry (library epic E46).
+        prereqs = store.prerequisite_statuses(
+            conn, list(items.values()),
+            in_scope=_cross_item_in_scope(ident, black_box))
         epic_states = store.epic_states_of(conn, list(items.values()))
         # BATCHED THE SAME WAY, over the entry ids directly rather than the
         # resolved rows: an entry is always an epic (`_validate_entries`), and an
@@ -2850,11 +3517,20 @@ async def get_course(course_id: str, request: Request):
         member_ids = sorted({mid for wp in waypoints for mid in wp["members"]})
         waypoint_items = {}
         if member_ids:
+            # **ALSO WALLED AGAINST THE READER'S BLACK-BOX SET** (library epic
+            # E46, security-reviewer round 1 on PR #378), for the same reason
+            # as the entries query above: `_do_move_product` never touches
+            # `courses.waypoints`, so a member can move to a black-box crew
+            # while a live Course still names it. A no-op when `black_box` is
+            # empty. Resolved through `is_reader_black_box_product`, not a
+            # literal match (round 3 on PR #378) — see `_cross_item_in_
+            # scope`'s docstring.
             placeholders = ",".join("?" * len(member_ids))
             scope, scope_params = _scope_clause(ident)
+            wall = _reader_signal_wall(black_box)
             for r in conn.execute(
                     f"SELECT {store.ITEM_COLUMNS} FROM issue_items "
-                    f"WHERE id IN ({placeholders}){scope}",
+                    f"WHERE id IN ({placeholders}){scope}{wall}",
                     [*member_ids, *scope_params]):
                 waypoint_items[r["id"]] = r
         events, elided = _course_history(conn, course_id)
@@ -4287,6 +4963,30 @@ def _do_resolve(ident, item_id: str, resolution: str, note, refs, owner):
         if refusal:
             return refusal
 
+        # **THE ITEM IS RE-READ UNDER THE WRITE LOCK, AND ITS CHECKS RE-RUN**
+        # (CQ·260). The checks above read it before the lock, and
+        # `/items/{id}/repropose` can un-approve an epic in between without
+        # changing its state, so the final `WHERE state = ?` compare below
+        # cannot see it. The early checks stay, for the refusal order this
+        # route gives; everything past this point uses the fresh row.
+        item = conn.execute("SELECT * FROM issue_items WHERE id = ?",
+                            (item_id,)).fetchone()
+        if item is None or not identity.in_scope(ident, item["product"]):
+            conn.rollback()
+            return 404, {"error": "no such item"}
+        if item["state"] in store.ITEM_TERMINAL:
+            conn.rollback()
+            return 409, {"error": f"already {item['state']}"}
+        if (item["type"] == store.ITEM_TYPE_EPIC
+                and item["maturity"] != store.ITEM_MATURITY_APPROVED):
+            conn.rollback()
+            return 409, {
+                "error": f"{item_id} is an epic that is not approved, and an "
+                         f"unapproved epic is not resolved",
+                "hint": f"approve it first through POST {APPROVE_ROUTE}, or "
+                        f"decline it through POST {DECLINE_ROUTE} if the work "
+                        f"will not happen"}
+
         # **A LIVE LEASE HELD BY SOMEONE ELSE REFUSES THE RESOLVE**
         # (security-reviewer, PR #9). This route forced the release
         # unconditionally, which made it the one door ADR-0026 names: any token
@@ -4898,6 +5598,316 @@ def _do_reconcile_pr(ident, item_id: str, outcome: str, owner: str):
             prerequisites=store.prerequisite_status(
                 conn, fresh, in_scope=_scope_predicate(ident)),
             epic_state=store.epic_state_of(conn, fresh))
+    finally:
+        conn.close()
+
+
+_MERGE_RECONCILE_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_MERGE_RECONCILE_AT_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+_MERGE_RECONCILE_FIELDS = ("pr_url", "merge_commit_sha", "merged_at",
+                          "merged_by", "owner")
+
+
+def _validate_merge_reconcile_body(payload: dict):
+    """The five required keys `POST /items/{id}/merge-reconcile` takes
+    (library-protocol §6.9): `pr_url`, `merge_commit_sha`, `merged_at`,
+    `merged_by` and `owner`, each a non-empty string. Anything else is 400.
+    Returns `(fields, None)` or `(None, (status, body))`.
+
+    **`owner` is required here, unlike `_claim_owner`'s every other call
+    site.** Every other write lets an absent `owner` fall back to the
+    token identity; this route's five keys are "all required" by the
+    contract, with no such fallback.
+    """
+    unknown = set(payload.keys()) - set(_MERGE_RECONCILE_FIELDS)
+    if unknown:
+        return None, (400, {
+            "error": f"unrecognised field(s) {sorted(unknown)}; only "
+                     f"{list(_MERGE_RECONCILE_FIELDS)} are accepted"})
+    fields = {}
+    for key in _MERGE_RECONCILE_FIELDS:
+        value = payload.get(key)
+        if not isinstance(value, str) or not value.strip():
+            return None, (400, {
+                "error": f"{key} is required and must be a non-empty string"})
+        fields[key] = value.strip()
+    if not _MERGE_RECONCILE_SHA_RE.match(fields["merge_commit_sha"]):
+        return None, (400, {
+            "error": "merge_commit_sha must be 40 lowercase hex characters"})
+    if not _MERGE_RECONCILE_AT_RE.match(fields["merged_at"]):
+        return None, (400, {
+            "error": "merged_at must be YYYY-MM-DDTHH:MM:SSZ"})
+    return fields, None
+
+
+@app.post("/items/{item_id}/merge-reconcile")
+async def merge_reconcile_item(request: Request, item_id: str):
+    """Close a `pr-open` item once its own linked PR has merged, confirmed on
+    GitHub by the caller rather than by the Library (library-protocol
+    §6.9). Ends the lease taken for this item — whoever holds it and
+    whatever crew it is recorded under — and resolves the item `fixed`.
+
+    **Reserved to one credential.** `item.merge_reconcile` is granted to no
+    role, so only an entry minted with it may call this at all, and the
+    mint (`mint_credential.py --file agents`, `--crew bosun`, `--grants
+    item.merge_reconcile`) names every other `agent`-role capability in
+    `--withholds`, so the credential holds `item.read` and
+    `item.merge_reconcile` and nothing else.
+
+    **Sets aside two rules every other item write keeps.** ADR-0026's force
+    rule — breaking a live lease is reserved to a human — and
+    `_hold_for_write`'s crew binding, for the one lease taken for this item
+    alone. What stands in their place: the capability itself, `pr_url`
+    matching the item's own linked `url`, and the state event naming whose
+    lease ended.
+
+    **Checked in order, refusing on the first failure**: the capability and
+    the item's product scope; the body; the item is `pr-open`; an epic item
+    is approved; `pr_url` matches the linked PR; no prerequisite is unmet;
+    the lease walk.
+    """
+    ident, err = _identify(request)
+    if err:
+        return err
+    if not identity.authorized(ident, "item.merge_reconcile"):
+        return refusals.forbidden("item.merge_reconcile")
+    # **THE BODY IS NOT PARSED HERE.** library-protocol §6.9 orders the
+    # capability and the item's product scope (404) before the body (400),
+    # so the raw bytes are carried into `_do_merge_reconcile` unparsed and
+    # read only after the scope check.
+    body_bytes = await request.body()
+    try:
+        result = await run_in_threadpool(_do_merge_reconcile, ident, item_id,
+                                         body_bytes)
+    except store.WritesDisabled as e:
+        return refusals.refuse(503, "the Library is not the write path yet",
+                               hint=str(e))
+    status, body = result
+    return JSONResponse(status_code=status, content=body)
+
+
+def _do_merge_reconcile(ident, item_id: str, body_bytes: bytes):
+    conn = store.connect_rw()
+    try:
+        item = conn.execute("SELECT * FROM issue_items WHERE id = ?",
+                            (item_id,)).fetchone()
+        if item is None or not identity.in_scope(ident, item["product"]):
+            return 404, {"error": "no such item"}
+
+        try:
+            payload = json.loads(body_bytes)
+        except (ValueError, TypeError):
+            return 400, {"error": "body must be a JSON object"}
+        if not isinstance(payload, dict):
+            return 400, {"error": "body must be a JSON object"}
+        fields, refusal = _validate_merge_reconcile_body(payload)
+        if refusal:
+            return refusal
+
+        refusal = _refuse_unless_pr_open(item)
+        if refusal:
+            return refusal
+
+        # **AN EPIC IS RESOLVED ONLY ONCE APPROVED** (library/decisions/0005),
+        # the same gate `/resolve` enforces — this route ends in the same
+        # `fixed` resolution and must not be the back door around it.
+        if (item["type"] == store.ITEM_TYPE_EPIC
+                and item["maturity"] != store.ITEM_MATURITY_APPROVED):
+            return 409, {
+                "error": f"{item_id} is an epic that is not approved, and an "
+                         f"unapproved epic is not merge-reconciled",
+                "hint": f"approve it first through POST {APPROVE_ROUTE}, or "
+                        f"decline it through POST {DECLINE_ROUTE} if the "
+                        f"work will not happen"}
+
+        # **`pr_url` MUST NAME THE PR THIS ITEM'S OWN `/link-pr` STORED**, so
+        # the route never closes an item over an unrelated merge. An item
+        # with no linked `url` at all reads the same as a mismatched one.
+        linked_url = store._json_or(item["refs"], {}).get("url")
+        if not isinstance(linked_url, str) or linked_url != fields["pr_url"]:
+            return 409, {
+                "error": "pr_url does not match the PR linked through "
+                         "/link-pr",
+                "reason": "pr-mismatch",
+                "hint": "link this PR first through POST "
+                        "/items/{id}/link-pr, or pass the pr_url that is "
+                        "linked"}
+
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
+
+        # **THE ITEM IS RE-READ UNDER THE WRITE LOCK, AND ITS CHECKS RE-RUN.**
+        # The checks above read it before the lock, and `/items/{id}/
+        # repropose` can un-approve a pr-open epic in between without
+        # changing its state, so the final `WHERE state = ?` compare cannot
+        # see it. The early checks stay, for the refusal order §6.9 gives.
+        item = conn.execute("SELECT * FROM issue_items WHERE id = ?",
+                            (item_id,)).fetchone()
+        if item is None or not identity.in_scope(ident, item["product"]):
+            return 404, {"error": "no such item"}
+        refusal = _refuse_unless_pr_open(item)
+        if refusal:
+            return refusal
+        if (item["type"] == store.ITEM_TYPE_EPIC
+                and item["maturity"] != store.ITEM_MATURITY_APPROVED):
+            return 409, {
+                "error": f"{item_id} is an epic that is not approved, and an "
+                         f"unapproved epic is not merge-reconciled",
+                "hint": f"approve it first through POST {APPROVE_ROUTE}, or "
+                        f"decline it through POST {DECLINE_ROUTE} if the "
+                        f"work will not happen"}
+        if store._json_or(item["refs"], {}).get("url") != fields["pr_url"]:
+            return 409, {
+                "error": "pr_url does not match the PR linked through "
+                         "/link-pr",
+                "reason": "pr-mismatch",
+                "hint": "link this PR first through POST "
+                        "/items/{id}/link-pr, or pass the pr_url that is "
+                        "linked"}
+
+        # **A BLOCKED ITEM STAYS pr-open, EVEN ONCE ITS PR HAS MERGED.** A
+        # crew records a post-merge check as a text prerequisite exactly so
+        # that a merge cannot close the item first (library-protocol
+        # §6.9); CQ·87 is this route resolving `fixed` over three unmet
+        # ones. Computed on this connection, inside this transaction, and
+        # before any write below — `lease.record_write`, the resolving
+        # `UPDATE`, and the lease release all come after this. `in_scope`
+        # is the same predicate the 200 response below resolves `missing`
+        # with: an item prerequisite outside this identity's scope still
+        # counts toward `blocked` (`store.prerequisite_statuses`'s own
+        # rule), it is only its title that stays hidden.
+        rendered, blocked = store.prerequisite_status(
+            conn, item, in_scope=_scope_predicate(ident))
+        if blocked:
+            return 409, {
+                "error": f"{item_id} has unmet prerequisites and cannot be "
+                         f"merge-reconciled",
+                "reason": "blocked",
+                "hint": "record a met verdict with POST "
+                        "/items/{item_id}/prerequisites/verdict and retry",
+                "prerequisites": rendered}
+
+        root_id = lease.root_id_for(conn, item)
+        try:
+            # **THE SAME WALK CHECKOUT AND `/resolve` USE**, up the item's
+            # ancestors and down its subtree — see `lease.live_conflicts`.
+            conflicts = lease.live_conflicts(conn, root_id)
+        except lease.SubtreeTooLarge as too_big:
+            return 409, {
+                "error": f"cannot enumerate this subtree: {too_big}",
+                "hint": "the tree beneath this item is malformed or far "
+                        "larger than any real epic; investigate before "
+                        "reconciling anything beneath it"}
+
+        # **THE ROOT'S OWN LEASE, WHEN TAKEN FOR THIS ITEM, IS THE ONE THIS
+        # ROUTE MAY CLEAR ITSELF, DEAD OR ALIVE** (library-protocol §6.9) —
+        # released below whoever holds it and whatever crew it is recorded
+        # under, which is why it is carved out of `conflicts` here rather
+        # than compared by owner or crew the way every other write's "held"
+        # refusal is. Every other LIVE lease the walk finds — an ancestor's,
+        # a sibling's, or, when this item is an epic, a descendant's —
+        # still refuses; a dead one of those simply never reaches
+        # `conflicts` at all (`live_conflicts` excludes it), the same as
+        # every other route here.
+        root_lease = lease.live_lease_on(conn, root_id)
+        release_this = (root_lease if root_lease is not None
+                        and root_lease["taken_for"] == item_id
+                        else None)
+        others = [c for c in conflicts
+                 if not (release_this
+                         and c.lease["id"] == release_this["id"])]
+        if others:
+            held = others[0].lease
+            # **THE BLOCKING LEASE'S OWN PRODUCT IS CHECKED BEFORE ITS HOLDER
+            # IS NAMED**, as at every other disclosure site (`_lease_root_
+            # visible`): the conflicting lease sits on a different row from
+            # the item the caller proved scope over, and that row's product
+            # is a separate fact.
+            if not _lease_root_visible(conn, ident, held):
+                return 409, {
+                    "error": "a live lease fences this item, and that lease "
+                             "is outside this identity's scope",
+                    "reason": "held",
+                    "hint": "the fence is real but its holder is not yours "
+                            "to see; this item stays pr-open",
+                }
+            return 409, {
+                "error": f"a live lease on {held['root_id']} is held by "
+                         f"{held['holder']}",
+                "reason": "held",
+                "lease": lease.lease_dict(held),
+                "hint": "this item stays pr-open; retry once the lease is "
+                        "released or dead",
+            }
+
+        # **WITH NO LIVE LEASE ON THE ROOT, THE ROUTE HOLDS THE ITEM FOR
+        # THIS ONE WRITE, AS `/resolve` DOES** (via `_hold_for_write`) —
+        # true whether the root carries no lease row at all or only a dead
+        # one, and independent of `release_this`: a dead lease taken for
+        # this item is both released below (reason `merged`) and the write
+        # itself still needs its own one-time hold, exactly as a dead
+        # lease taken for this item is both released and re-held under
+        # `/resolve`'s own `_hold_for_write` plus its final
+        # `release_for`.
+        if root_lease is None or lease.is_dead(root_lease):
+            lease.record_write(conn, item, holder=fields["owner"],
+                               actor=ident.actor, act="a merge-reconcile",
+                               holder_crew=ident.crew)
+
+        now = _dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None)
+        prev = item["state"]
+        cur = conn.execute(
+            "UPDATE issue_items SET state = ?, resolution = ?, resolved_by = ?, "
+            "resolved_at = ? WHERE id = ? AND state = ?",
+            ("fixed", "fixed", ident.actor, now.isoformat(" "), item_id, prev))
+        if cur.rowcount != 1:
+            conn.rollback()
+            fresh = conn.execute("SELECT state FROM issue_items WHERE id = ?",
+                                 (item_id,)).fetchone()
+            if fresh is None:
+                return 404, {"error": "no such item"}
+            return 409, {
+                "error": f"the item is no longer {prev}; it is now "
+                         f"{fresh['state']}",
+                "hint": "re-read the item and retry against its current state"}
+
+        # **RELEASED HERE, IN THE SAME TRANSACTION AS THE RESOLVE** — `force`
+        # is safe because `release_this` is the one lease this route may end
+        # unconditionally, established above rather than assumed.
+        released = None
+        if release_this is not None:
+            released = lease.release_for(
+                conn, item, holder=release_this["holder"], actor=ident.actor,
+                reason=lease.LEASE_MERGED, force=True)
+
+        # **THE STATE EVENT NAMES WHOSE LEASE ENDED**, so the item's thread
+        # shows which merge ended which holder's work after the response is
+        # gone (library-protocol §6.9).
+        if released:
+            lease_note = (f"released lease {released['id']} held by "
+                         f"{released['holder']} (crew "
+                         f"{released['holder_crew']})")
+        else:
+            lease_note = "no lease covered this item"
+        note = (f"merge-reconciled via pr_url={fields['pr_url']} "
+               f"merge_commit_sha={fields['merge_commit_sha']} "
+               f"merged_at={fields['merged_at']} "
+               f"merged_by={fields['merged_by']}; {lease_note}")
+        conn.execute(
+            "INSERT INTO issue_events (item_id, actor, from_state, to_state, "
+            "at, note) VALUES (?,?,?,?,?,?)",
+            (item_id, ident.actor, prev, "fixed", now.isoformat(" "), note))
+        conn.commit()
+        fresh = conn.execute("SELECT * FROM issue_items WHERE id = ?",
+                             (item_id,)).fetchone()
+        out = store.item_dict(
+            fresh, claim=lease.claim_status(conn, fresh),
+            prerequisites=store.prerequisite_status(
+                conn, fresh, in_scope=_scope_predicate(ident)),
+            epic_state=store.epic_state_of(conn, fresh))
+        out["lease_released"] = lease.lease_dict(released) if released else None
+        return 200, out
     finally:
         conn.close()
 
@@ -5519,6 +6529,88 @@ APPROVE_ROUTE = "/items/{item_id}/approve"
 DECLINE_ROUTE = "/items/{item_id}/decline"
 REPROPOSE_ROUTE = "/items/{item_id}/repropose"
 MODEL_ROUTE = "/items/{item_id}/model"
+
+
+def _act_bearer_refusal(ident, reserved_capability: str):
+    """None, or the 403 refusing a bearer that may not even attempt a
+    signed act on this route — called once the three headers are known to
+    be present, check 2 ("the bearer") of platform/contracts/library-
+    protocol §2.2's "Signed item acts".
+
+    A bearer holding `reserved_capability` (today's unnarrowed Deck, or
+    Orient) passes here exactly as it always has, whether or not the
+    proof that follows refuses; so does one holding only
+    `item.signed_act` (Deck once its entry is re-minted). Neither is
+    enough on `/approve` or `/decline`, which also need `course.write` —
+    the caller checks that separately, since it applies on both the
+    signed-act path and today's unchanged one."""
+    if (identity.authorized(ident, "item.signed_act")
+            or identity.authorized(ident, reserved_capability)):
+        return None
+    return refusals.forbidden("item.signed_act")
+
+
+def _missing_proof_refusal():
+    """403 `proof-refused`/`missing` (platform/contracts/library-protocol
+    §2.2's "Signed item acts", check 1, "whether a proof is present"): with
+    none of the three `Library-Act-*` headers, a bearer holding
+    `item.signed_act` and not the route's reserved capability sent no
+    proof. Returned at the point the bearer is checked, before the body is
+    parsed or the item is looked up."""
+    return refusals.refuse(403, "proof-refused", reason="missing")
+
+
+def _verify_act_proof(action: str, item_id: str, item, body: bytes, headers):
+    """`(person_email, signing_certificate_sha256, proof_digest)` for a
+    verified signed act proof. Called with `item` already fetched and
+    found, so this is check 5 ("the proof") of
+    platform/contracts/library-protocol §2.2's "Signed item acts", run
+    immediately after check 4 ("the item") and before check 7 (the replay
+    check, `_record_act_proof`) and check 8 ("the act itself").
+
+    Raises `item_act.ProofRefused` or `item_act.ActStale` on refusal —
+    the caller's own `except` clause turns either into the `(status,
+    body)` tuple its own refusals already return, via `_act_proof_refusal`."""
+    return item_act.verify(
+        action=action, item_id=item_id,
+        specification=item["specification"],
+        definition_of_done=item["definition_of_done"],
+        maturity=item["maturity"], model=item["model_choice"],
+        body=body, headers=headers)
+
+
+def _act_proof_refusal(exc) -> tuple[int, dict]:
+    """The `(status, body)` refusal for an `item_act.ProofRefused` or
+    `item_act.ActStale` exception `_verify_act_proof` raised, in the shape
+    every other refusal in this module already takes."""
+    if isinstance(exc, item_act.ActStale):
+        return 409, {"error": "stale", "changed": exc.changed}
+    body = {"error": "proof-refused", "reason": exc.reason}
+    body.update(exc.fields)
+    return 403, body
+
+
+def _record_act_proof(conn, proof_digest: str) -> tuple[int, dict] | None:
+    """`None` on a proof used for the first time, or the 403 refusing a
+    replay (check 7 of §2.2's "Signed item acts"): "A proof is used once".
+
+    Inserts `proof_digest` — the sha256 of the certificate's DER followed
+    by the sent envelope bytes, from `item_act.verify` — into
+    `item_act_proofs`, whose primary key makes a second insert of the same
+    digest fail. The insert runs in `conn`'s own open transaction, so it
+    commits only alongside the act's write that follows and never on a
+    later refusal in this same request; two concurrent requests holding one
+    proof serialize on `BEGIN IMMEDIATE`, and the second sees this
+    conflict. The caller's own refusal (not this function) rolls the whole
+    transaction back on every path out, so a refused or failed act leaves
+    its proof unused."""
+    try:
+        conn.execute(
+            "INSERT INTO item_act_proofs (proof_digest) VALUES (?)",
+            (proof_digest,))
+    except sqlite3.IntegrityError:
+        return 403, {"error": "proof-refused", "reason": "replayed"}
+    return None
 
 
 @app.post("/items/{item_id}/correct")
@@ -6404,37 +7496,74 @@ async def approve_epic(request: Request, item_id: str):
     (`acting_human`), the Course and the 1-based `position` the epic took. The
     same facts, plus the two digests, are written to the item's thread and to
     the Course's history where that approval already writes one.
+
+    **A SIGNED PROOF TAKES THE PLACE OF `acting_human` AND `epic.approve`,
+    NEVER BOTH AT ONCE** (platform/contracts/library-protocol §2.2's "Signed
+    item acts", the 2026-11-06 amendment to platform/decisions/0087). A
+    request carrying any of the three `Library-Act-*` headers is checked as
+    a signed act: the bearer must hold `item.signed_act` (Deck's entry, once
+    re-minted) or `epic.approve` (today's unnarrowed Deck, or Orient) —
+    `_act_bearer_refusal` — still alongside `course.write`, and a verified
+    proof's certificate names who approved in place of `acting_human`, which
+    this path never reads from the body at all. A request with none of the
+    three headers from a bearer holding `epic.approve` is checked exactly
+    as it always has been. One with none of the three headers from a
+    bearer holding only `item.signed_act` is 403 `proof-refused` `missing`
+    (check 1, "whether a proof is present") rather than today's path —
+    read from the headers alone, before `course.write`, the body or the
+    item are checked — that capability opens no door here by itself.
     """
     ident, err = _identify(request)
     if err:
         return err
-    for capability in ("epic.approve", "course.write"):
-        if not identity.authorized(ident, capability):
-            return refusals.forbidden(capability)
-    try:
-        payload = await request.json()
-    except (ValueError, TypeError):
-        return refusals.refuse(400, "body must be a JSON object")
+    proof_mode = item_act.any_act_header_present(request.headers)
+    if proof_mode:
+        refusal = _act_bearer_refusal(ident, "epic.approve")
+        if refusal:
+            return refusal
+    elif not identity.authorized(ident, "epic.approve"):
+        if identity.authorized(ident, "item.signed_act"):
+            return _missing_proof_refusal()
+        return refusals.forbidden("epic.approve")
+    if not identity.authorized(ident, "course.write"):
+        return refusals.forbidden("course.write")
+    if proof_mode:
+        body_bytes = await request.body()
+        try:
+            payload = json.loads(body_bytes)
+        except (ValueError, TypeError):
+            return refusals.refuse(400, "body must be a JSON object")
+    else:
+        try:
+            payload = await request.json()
+        except (ValueError, TypeError):
+            return refusals.refuse(400, "body must be a JSON object")
     if not isinstance(payload, dict):
         return refusals.refuse(400, "body must be a JSON object")
-    # NEVER FALLS BACK TO `ident.actor`, as the signal-ack path does not: writing
-    # the client into this field would record it as the person who approved.
-    human, attest_err = identity.attested_human(ident, payload)
-    if attest_err:
-        return refusals.refuse(403, attest_err["error"])
+    human = None
+    if not proof_mode:
+        # NEVER FALLS BACK TO `ident.actor`, as the signal-ack path does
+        # not: writing the client into this field would record it as the
+        # person who approved.
+        human, attest_err = identity.attested_human(ident, payload)
+        if attest_err:
+            return refusals.refuse(403, attest_err["error"])
     owner, err = _claim_owner(payload, ident)
     if err:
         return err
     try:
         status, body = await run_in_threadpool(
-            _do_approve, ident, item_id, human, owner)
+            _do_approve, ident, item_id, human, owner,
+            act_headers=request.headers if proof_mode else None,
+            act_body=body_bytes if proof_mode else None)
     except store.WritesDisabled as e:
         return refusals.refuse(503, "the Library is not the write path yet",
                                hint=str(e))
     return JSONResponse(status_code=status, content=body)
 
 
-def _do_approve(ident, item_id: str, human: str, owner: str):
+def _do_approve(ident, item_id: str, human: str | None, owner: str, *,
+                act_headers=None, act_body: bytes | None = None):
     conn = store.connect_rw()
     try:
         # **THE WRITE LOCK BEFORE THE FIRST READ, AND IT IS NOT THE LEASE.** The
@@ -6450,6 +7579,16 @@ def _do_approve(ident, item_id: str, human: str, owner: str):
         if item is None or not identity.in_scope(ident, item["product"]):
             nf = refusals.not_found()
             return nf.status_code, json.loads(nf.body)
+        fingerprint = None
+        if act_headers is not None:
+            try:
+                human, fingerprint, proof_digest = _verify_act_proof(
+                    "approve", item_id, item, act_body, act_headers)
+            except (item_act.ProofRefused, item_act.ActStale) as exc:
+                return _act_proof_refusal(exc)
+            replay_refusal = _record_act_proof(conn, proof_digest)
+            if replay_refusal:
+                return replay_refusal
         if item["type"] != store.ITEM_TYPE_EPIC:
             return 400, {
                 "error": f"only an epic is approved here, and {item_id} is a "
@@ -6546,24 +7685,29 @@ def _do_approve(ident, item_id: str, human: str, owner: str):
                     f"{', where it stood before its demotion' if restored else ''}"
                     f".\n\n"
                     f"specification_sha256: {spec_sha256 or 'none'}\n"
-                    f"definition_of_done_sha256: {dod_sha256 or 'none'}",
+                    f"definition_of_done_sha256: {dod_sha256 or 'none'}"
+                    + (f"\nsigning_certificate_sha256: {fingerprint}"
+                       if fingerprint else ""),
                     store.MAX_ITEM_TEXT), None, now))
         conn.commit()
         fresh = conn.execute("SELECT * FROM issue_items WHERE id = ?",
                              (item_id,)).fetchone()
+        approval = {"approved_by": ident.actor, "acting_human": human,
+                   "course_id": course["id"], "position": position,
+                   "course_size": len(entries),
+                   "newly_placed": not placed,
+                   "restored_position": restored,
+                   "specification_sha256": spec_sha256,
+                   "definition_of_done_sha256": dod_sha256}
+        if fingerprint:
+            approval["signing_certificate_sha256"] = fingerprint
         return 200, {
             "item": store.item_dict(
                 fresh, claim=lease.claim_status(conn, fresh),
                 prerequisites=store.prerequisite_status(
                     conn, fresh, in_scope=_scope_predicate(ident)),
                 epic_state=store.epic_state_of(conn, fresh)),
-            "approval": {"approved_by": ident.actor, "acting_human": human,
-                         "course_id": course["id"], "position": position,
-                         "course_size": len(entries),
-                         "newly_placed": not placed,
-                         "restored_position": restored,
-                         "specification_sha256": spec_sha256,
-                         "definition_of_done_sha256": dod_sha256}}
+            "approval": approval}
     finally:
         conn.close()
 
@@ -6608,22 +7752,44 @@ async def decline_epic(request: Request, item_id: str):
     human, the reason, the work items resolved, the sub-epics declined,
     where this epic left the Course (or `None`), and the same two text
     digests `/approve` records.
+
+    **A SIGNED PROOF TAKES THE PLACE OF `acting_human` AND `epic.approve`,
+    NEVER BOTH AT ONCE** — see `approve_epic`'s own paragraph on this; the
+    two routes take the same signed-act path for the same reason, missing
+    proof included.
     """
     ident, err = _identify(request)
     if err:
         return err
-    for capability in ("epic.approve", "course.write"):
-        if not identity.authorized(ident, capability):
-            return refusals.forbidden(capability)
-    try:
-        payload = await request.json()
-    except (ValueError, TypeError):
-        return refusals.refuse(400, "body must be a JSON object")
+    proof_mode = item_act.any_act_header_present(request.headers)
+    if proof_mode:
+        refusal = _act_bearer_refusal(ident, "epic.approve")
+        if refusal:
+            return refusal
+    elif not identity.authorized(ident, "epic.approve"):
+        if identity.authorized(ident, "item.signed_act"):
+            return _missing_proof_refusal()
+        return refusals.forbidden("epic.approve")
+    if not identity.authorized(ident, "course.write"):
+        return refusals.forbidden("course.write")
+    if proof_mode:
+        body_bytes = await request.body()
+        try:
+            payload = json.loads(body_bytes)
+        except (ValueError, TypeError):
+            return refusals.refuse(400, "body must be a JSON object")
+    else:
+        try:
+            payload = await request.json()
+        except (ValueError, TypeError):
+            return refusals.refuse(400, "body must be a JSON object")
     if not isinstance(payload, dict):
         return refusals.refuse(400, "body must be a JSON object")
-    human, attest_err = identity.attested_human(ident, payload)
-    if attest_err:
-        return refusals.refuse(403, attest_err["error"])
+    human = None
+    if not proof_mode:
+        human, attest_err = identity.attested_human(ident, payload)
+        if attest_err:
+            return refusals.refuse(403, attest_err["error"])
     reason = payload.get("reason")
     if reason is not None and not isinstance(reason, str):
         return refusals.refuse(400, "reason must be a string when present")
@@ -6632,14 +7798,17 @@ async def decline_epic(request: Request, item_id: str):
         return err
     try:
         status, body = await run_in_threadpool(
-            _do_decline, ident, item_id, human, reason, owner)
+            _do_decline, ident, item_id, human, reason, owner,
+            act_headers=request.headers if proof_mode else None,
+            act_body=body_bytes if proof_mode else None)
     except store.WritesDisabled as e:
         return refusals.refuse(503, "the Library is not the write path yet",
                                hint=str(e))
     return JSONResponse(status_code=status, content=body)
 
 
-def _do_decline(ident, item_id: str, human: str, reason: str | None, owner: str):
+def _do_decline(ident, item_id: str, human: str | None, reason: str | None,
+                owner: str, *, act_headers=None, act_body: bytes | None = None):
     conn = store.connect_rw()
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -6648,6 +7817,16 @@ def _do_decline(ident, item_id: str, human: str, reason: str | None, owner: str)
         if item is None or not identity.in_scope(ident, item["product"]):
             nf = refusals.not_found()
             return nf.status_code, json.loads(nf.body)
+        fingerprint = None
+        if act_headers is not None:
+            try:
+                human, fingerprint, proof_digest = _verify_act_proof(
+                    "decline", item_id, item, act_body, act_headers)
+            except (item_act.ProofRefused, item_act.ActStale) as exc:
+                return _act_proof_refusal(exc)
+            replay_refusal = _record_act_proof(conn, proof_digest)
+            if replay_refusal:
+                return replay_refusal
         if item["type"] != store.ITEM_TYPE_EPIC:
             return 400, {
                 "error": f"only an epic is declined here, and {item_id} is a "
@@ -6794,24 +7973,29 @@ def _do_decline(ident, item_id: str, human: str, reason: str | None, owner: str)
                    if epics_declined else "")
                 + _left_course_note(left_course)
                 + f"\n\nspecification_sha256: {spec_sha256 or 'none'}\n"
-                  f"definition_of_done_sha256: {dod_sha256 or 'none'}",
+                  f"definition_of_done_sha256: {dod_sha256 or 'none'}"
+                + (f"\nsigning_certificate_sha256: {fingerprint}"
+                   if fingerprint else ""),
                 store.MAX_ITEM_TEXT), None, now))
         conn.commit()
         fresh = conn.execute("SELECT * FROM issue_items WHERE id = ?",
                              (item_id,)).fetchone()
+        decline = {"declined_by": ident.actor, "acting_human": human,
+                  "reason": outcome,
+                  "children_resolved": [c["id"] for c in closed_items],
+                  "epics_declined": epics_declined,
+                  "left_course": left_course,
+                  "specification_sha256": spec_sha256,
+                  "definition_of_done_sha256": dod_sha256}
+        if fingerprint:
+            decline["signing_certificate_sha256"] = fingerprint
         return 200, {
             "item": store.item_dict(
                 fresh, claim=lease.claim_status(conn, fresh),
                 prerequisites=store.prerequisite_status(
                     conn, fresh, in_scope=_scope_predicate(ident)),
                 epic_state=store.epic_state_of(conn, fresh)),
-            "decline": {"declined_by": ident.actor, "acting_human": human,
-                        "reason": outcome,
-                        "children_resolved": [c["id"] for c in closed_items],
-                        "epics_declined": epics_declined,
-                        "left_course": left_course,
-                        "specification_sha256": spec_sha256,
-                        "definition_of_done_sha256": dod_sha256}}
+            "decline": decline}
     finally:
         conn.close()
 
@@ -6964,22 +8148,44 @@ async def set_item_model(request: Request, item_id: str):
     Body: `model` (a non-empty string to set, or null to clear; required),
     `acting_human` (required), optionally `reason` and `owner`. Returns the item,
     whose `model_choice` is the stored choice or null.
+
+    **A SIGNED PROOF TAKES THE PLACE OF `acting_human` AND `item.model`,
+    NEVER BOTH AT ONCE** — see `approve_epic`'s own paragraph on this; this
+    route takes the same signed-act path, gated on `item.signed_act` or
+    `item.model` rather than `epic.approve`, and with no `course.write`
+    requirement of its own. A bearer holding only `item.signed_act` that
+    sends none of the three headers is 403 `proof-refused` `missing`.
     """
     ident, err = _identify(request)
     if err:
         return err
-    if not identity.authorized(ident, "item.model"):
-        return refusals.forbidden("item.model")
-    try:
-        payload = await request.json()
-    except (ValueError, TypeError):
-        return refusals.refuse(400, "body must be a JSON object")
+    proof_mode = item_act.any_act_header_present(request.headers)
+    if proof_mode:
+        refusal = _act_bearer_refusal(ident, "item.model")
+        if refusal:
+            return refusal
+        body_bytes = await request.body()
+        try:
+            payload = json.loads(body_bytes)
+        except (ValueError, TypeError):
+            return refusals.refuse(400, "body must be a JSON object")
+    else:
+        if not identity.authorized(ident, "item.model"):
+            if identity.authorized(ident, "item.signed_act"):
+                return _missing_proof_refusal()
+            return refusals.forbidden("item.model")
+        try:
+            payload = await request.json()
+        except (ValueError, TypeError):
+            return refusals.refuse(400, "body must be a JSON object")
     if not isinstance(payload, dict):
         return refusals.refuse(400, "body must be a JSON object")
-    # NEVER FALLS BACK TO `ident.actor`, as `approve_epic` does not.
-    human, attest_err = identity.attested_human(ident, payload)
-    if attest_err:
-        return refusals.refuse(403, attest_err["error"])
+    human = None
+    if not proof_mode:
+        # NEVER FALLS BACK TO `ident.actor`, as `approve_epic` does not.
+        human, attest_err = identity.attested_human(ident, payload)
+        if attest_err:
+            return refusals.refuse(403, attest_err["error"])
     if "model" not in payload:
         return refusals.refuse(
             400, "model is required: a model name to set, or null to clear")
@@ -7005,15 +8211,18 @@ async def set_item_model(request: Request, item_id: str):
         return err
     try:
         status, body = await run_in_threadpool(
-            _do_set_model, ident, item_id, human, owner, model, reason)
+            _do_set_model, ident, item_id, human, owner, model, reason,
+            act_headers=request.headers if proof_mode else None,
+            act_body=body_bytes if proof_mode else None)
     except store.WritesDisabled as e:
         return refusals.refuse(503, "the Library is not the write path yet",
                                hint=str(e))
     return JSONResponse(status_code=status, content=body)
 
 
-def _do_set_model(ident, item_id: str, human: str, owner: str,
-                  model: str | None, reason: str | None):
+def _do_set_model(ident, item_id: str, human: str | None, owner: str,
+                  model: str | None, reason: str | None, *,
+                  act_headers=None, act_body: bytes | None = None):
     conn = store.connect_rw()
     try:
         item = conn.execute("SELECT * FROM issue_items WHERE id = ?",
@@ -7021,6 +8230,16 @@ def _do_set_model(ident, item_id: str, human: str, owner: str,
         if item is None or not identity.in_scope(ident, item["product"]):
             nf = refusals.not_found()
             return nf.status_code, json.loads(nf.body)
+        fingerprint = None
+        if act_headers is not None:
+            try:
+                human, fingerprint, proof_digest = _verify_act_proof(
+                    "model", item_id, item, act_body, act_headers)
+            except (item_act.ProofRefused, item_act.ActStale) as exc:
+                return _act_proof_refusal(exc)
+            replay_refusal = _record_act_proof(conn, proof_digest)
+            if replay_refusal:
+                return replay_refusal
         if item["state"] in store.ITEM_TERMINAL:
             return 409, {"error": f"item is {item['state']}; a terminal item's "
                                   f"model is not changed"}
@@ -7029,18 +8248,26 @@ def _do_set_model(ident, item_id: str, human: str, owner: str,
         if refusal:
             return refusal
         now = _dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None).isoformat(" ")
+        # `fingerprint` (None when unsigned) is the sixth column on both the
+        # set and the clear branch: a signed act carries the certificate's
+        # fingerprint whichever way it chose, and an unsigned act clears it,
+        # so a clear can never leave a stale fingerprint from an earlier set
+        # (platform/contracts/library-protocol §6.2).
         if model is None:
-            columns = (None, None, None, None, None)
+            columns = (None, None, None, None, None, fingerprint)
             text = (f"**Model choice cleared** by {ident.actor} for {human}"
                     + (f": {reason}" if reason else "."))
         else:
-            columns = (model, reason, ident.actor, human, now)
+            columns = (model, reason, ident.actor, human, now, fingerprint)
             text = (f"**Model set to `{model}`** by {ident.actor} for {human}"
                     + (f": {reason}" if reason else "."))
+        if fingerprint:
+            text += f"\n\nsigning_certificate_sha256: {fingerprint}"
         # Conditional on the state this request read, as `/correct` is.
         cur = conn.execute(
             "UPDATE issue_items SET model_choice = ?, model_reason = ?, "
-            "model_set_by_client = ?, model_acting_human = ?, model_set_at = ? "
+            "model_set_by_client = ?, model_acting_human = ?, model_set_at = ?, "
+            "model_signing_certificate_sha256 = ? "
             "WHERE id = ? AND state = ?",
             (*columns, item_id, item["state"]))
         if cur.rowcount != 1:
@@ -8403,11 +9630,20 @@ def _refuse_on_capped_ledger(conn, product: str):
     does.** `store.ledger_state` reports `warning` for information; this
     function refuses on `soft_capped` or `hard_capped` alone, matching the
     specification's "a soft cap refuses new grants... a hard cap revokes the
-    tokens held by that project's active runs" — this route is the soft cap's
-    half. A hard-capped total also refuses admission here, because Phase 5's
-    revocation is not built yet (see `POST /ledger-entries`'s docstring for
-    what that means and does not mean) and an unenforced hard cap that still
-    let new work start would be a cap in name only.
+    tokens held by that project's active runs." A hard-capped total refuses
+    a fresh checkout here independently of that revocation: revoking the
+    cards already issued must not reopen admission for a new one, so this
+    refusal and `store.record_spend`'s revocation both have to hold, each
+    on its own call path, for the hard cap to mean anything.
+
+    **`_do_redeem` calls this same function for its own hard-cap refusal**
+    (library/specs/library-card-credential-and-revocation-plan §5), and
+    acts on it only when the returned `ledger["cap"]` reads `hard_cap` — a
+    soft-capped ledger must not refuse a redemption, because the grant was
+    already made at the checkout that minted the slip. The same filter
+    leaves a `subscription_cap` refusal below out of `_do_redeem` too, by
+    construction rather than by a second check there — see this function's
+    own `subscription_cap` paragraph for why that is deliberate.
 
     **The refusal names the numbers, because a refusal a caller cannot act on
     wastes the run twice.** The lease refusal is the worked example this
@@ -8416,6 +9652,26 @@ def _refuse_on_capped_ledger(conn, product: str):
     retrying. Here the actionable facts are which cap was hit, the total, and
     that the answer changes at midnight LOCAL rather than at some hour the
     caller has to infer.
+
+    **`subscription_cap` refuses here too, checked independently of the
+    enforceable `state` above** (platform/decisions/0109): a ledger whose
+    `subscription_cap_usd_micro` has been reached by the day's non-enforceable
+    total stops new work at checkout exactly as `hard_capped` does, read
+    through `store.ledger_subscription_total` and `store.subscription_capped`
+    rather than through `store.ledger_total`/`store.ledger_state` — the two
+    totals are never compared against each other's cap. Checked only once
+    the enforceable axis above has answered `None`, since an already-hard- or
+    soft-capped ledger's refusal is sufficient on its own and takes priority.
+
+    **Deliberately NOT extended to `_do_redeem`.** Redeeming a call slip
+    mints no new admission — it completes one checkout already granted — and
+    the decision names only checkout among the places that stop on this
+    crossing. The hard-cap case `_do_redeem` does act on is paired with
+    `store.record_spend` revoking every active card on the same crossing, so
+    refusing the redemption too keeps that an all-or-nothing stop; a
+    subscription crossing revokes no card (the decision does not name
+    `library_cards.revoke_for_hard_cap`), so leaving a slip minted before the
+    crossing free to redeem does not reopen anything this crossing closed.
     """
     ledger = store.live_ledger(conn, "project", product)
     if ledger is None:
@@ -8423,24 +9679,43 @@ def _refuse_on_capped_ledger(conn, product: str):
     day = local_day()
     total = store.ledger_total(conn, ledger["id"], day)
     state = store.ledger_state(ledger, total)
-    if state not in (store.LEDGER_STATE_SOFT_CAPPED, store.LEDGER_STATE_HARD_CAPPED):
-        return None
-    cap_name = "hard_cap" if state == store.LEDGER_STATE_HARD_CAPPED else "soft_cap"
-    cap_micro = (ledger["hard_cap_usd_micro"] if state == store.LEDGER_STATE_HARD_CAPPED
-                else ledger["soft_cap_usd_micro"])
-    return 409, {
-        "error": f"the ledger for {product!r} has reached its {cap_name} for {day}",
-        "hint": "this is not a reason to try another item — every item on this "
-                "product refuses the same way until the day rolls over "
-                "(local midnight) or the cap is raised, which only a human "
-                "may do through Orient",
-        "ledger": {
-            "id": ledger["id"], "scope_kind": "project", "scope_id": product,
-            "day": day, "state": state,
-            "cap": cap_name, "cap_usd": cap_micro / 1_000_000,
-            "total_usd": total / 1_000_000,
-        },
-    }
+    if state in (store.LEDGER_STATE_SOFT_CAPPED, store.LEDGER_STATE_HARD_CAPPED):
+        cap_name = ("hard_cap" if state == store.LEDGER_STATE_HARD_CAPPED
+                   else "soft_cap")
+        cap_micro = (ledger["hard_cap_usd_micro"]
+                    if state == store.LEDGER_STATE_HARD_CAPPED
+                    else ledger["soft_cap_usd_micro"])
+        return 409, {
+            "error": f"the ledger for {product!r} has reached its {cap_name} for {day}",
+            "hint": "this is not a reason to try another item — every item on this "
+                    "product refuses the same way until the day rolls over "
+                    "(local midnight) or the cap is raised, which only a human "
+                    "may do through Orient",
+            "ledger": {
+                "id": ledger["id"], "scope_kind": "project", "scope_id": product,
+                "day": day, "state": state,
+                "cap": cap_name, "cap_usd": cap_micro / 1_000_000,
+                "total_usd": total / 1_000_000,
+            },
+        }
+    subscription_total = store.ledger_subscription_total(conn, ledger["id"], day)
+    if store.subscription_capped(ledger, subscription_total):
+        return 409, {
+            "error": f"the ledger for {product!r} has reached its "
+                     f"subscription_cap for {day}",
+            "hint": "this is not a reason to try another item — every item on this "
+                    "product refuses the same way until the day rolls over "
+                    "(local midnight) or the cap is raised, which only a human "
+                    "may do through Orient",
+            "ledger": {
+                "id": ledger["id"], "scope_kind": "project", "scope_id": product,
+                "day": day, "state": store.LEDGER_STATE_SUBSCRIPTION_CAPPED,
+                "cap": "subscription_cap",
+                "cap_usd": ledger["subscription_cap_usd_micro"] / 1_000_000,
+                "total_usd": subscription_total / 1_000_000,
+            },
+        }
+    return None
 
 
 # THE FALLBACK `model` VALUE, SERVED WHEN NOTHING RESOLVES ONE
@@ -8498,13 +9773,20 @@ def _resolve_persona(ident: identity.Identity,
     not be told two different models.
 
     **THE MATCH RUNS OVER EVERY AGENT DOCUMENT, UNNARROWED, AND ONLY THE
-    RESULT IS THEN CHECKED AGAINST SCOPE** (issue_01M35QG0VANA5P1XE3PH6A7PS4):
+    RESULT IS THEN CHECKED AGAINST THE BOUND PROFILE** (issue_01M35QG0VANA5P1XE3PH6A7PS4):
     narrowing the candidate set to `ident`'s profile before the id-suffix
     match could change which copy the ambiguity tiebreak above prefers, which
-    would disagree with `agentctl`'s own unscoped resolution. A bound identity
-    whose persona resolves outside its profile gets exactly the answer an
-    unresolved persona gets — the same "not yours to see" shape
-    `_bound_scope_clause`'s other callers give a document outside scope.
+    would disagree with `agentctl`'s own unscoped resolution. An identity
+    whose persona resolves outside its bound profile gets exactly the answer
+    an unresolved persona gets.
+
+    **A CREW'S `reference_scope` APPLIES HERE, EXCEPT TO THE ROSTER'S OWN
+    DEFINITIONS** (`_persona_scope_clause`, CQ·283). `persona_md` carries
+    the matched document's body, so without the crew's scope a caller could
+    name any persona and read any agent document in the knowledge base
+    (security-reviewer, library#390 round 1). The roster's definitions, in
+    `ROSTER_AGENT_PROJECTS`, are exempt: every crew's runs are dispatched as
+    them, and decision 0107's default scopes leave `agent-platform` out.
 
     **A FAILURE HERE MUST NOT COST THE CALLER ITS CHECKOUT**, the same
     contract `_slip_docs` holds for a profile bundle: this returns a reason
@@ -8525,12 +9807,13 @@ def _resolve_persona(ident: identity.Identity,
         if len(matches) > 1:
             matches = [r for r in matches if r["project"] == "agent-platform"]
         doc = matches[0] if len(matches) == 1 else None
-        # A BOUND IDENTITY PAYS FOR THE SCOPE CHECK WHETHER OR NOT THE PERSONA
-        # RESOLVED (security-reviewer, #268 round 3). Run only on a match, the
-        # extra control-database read and query made "a document of this name
-        # exists somewhere" measurable in latency, though the body was already
-        # identical. An id no document carries stands in when nothing matched.
-        scope = _bound_scope_clause(ident)
+        # A BOUND OR CREW-SCOPED IDENTITY PAYS FOR THE SCOPE CHECK WHETHER OR
+        # NOT THE PERSONA RESOLVED (security-reviewer, #268 round 3). Run
+        # only on a match, the extra control-database read and query made "a
+        # document of this name exists somewhere" measurable in latency,
+        # though the body was already identical. An id no document carries
+        # stands in when nothing matched.
+        scope = _persona_scope_clause(ident)
         if scope is not None:
             scope_clause, scope_params = scope
             in_scope = conn.execute(
@@ -8548,6 +9831,39 @@ def _resolve_persona(ident: identity.Identity,
         return None, PERSONA_INDEX_UNREADABLE
     finally:
         conn.close()
+
+
+# **THE PROJECTS THAT HOLD THE SHARED ROSTER'S AGENT DEFINITIONS**: the
+# personas `agentctl spawn` dispatches for every crew (`agent-platform`:
+# reviewer, security-reviewer, platform-coder and the rest; `platform`:
+# scout and web-researcher). A call-slip grant resolves a persona in these
+# projects whatever the crew's `reference_scope`, because a run of any crew
+# may be dispatched as one, and the default scopes of decision 0107 leave
+# `agent-platform` out. An agent document in any other project is read under
+# the crew's scope, as every other Reference Room read is.
+ROSTER_AGENT_PROJECTS = ("agent-platform", "platform")
+
+
+def _persona_scope_clause(ident: identity.Identity
+                          ) -> tuple[str, list] | None:
+    """The ceiling on a call-slip grant's persona lookup: the card's bound
+    profile, ANDed with the crew's `reference_scope` widened by
+    `ROSTER_AGENT_PROJECTS`. `None` when neither limit applies."""
+    parts: list[str] = []
+    params: list = []
+    bound = _bound_scope_clause(ident)
+    if bound is not None:
+        parts.append(f"({bound[0]})")
+        params.extend(bound[1])
+    crew = _crew_scope_clause(ident)
+    if crew is not None:
+        marks = ", ".join("?" for _ in ROSTER_AGENT_PROJECTS)
+        parts.append(f"(project IN ({marks}) OR ({crew[0]}))")
+        params.extend(ROSTER_AGENT_PROJECTS)
+        params.extend(crew[1])
+    if not parts:
+        return None
+    return " AND ".join(parts), params
 
 
 def _persona_model(doc: sqlite3.Row | None) -> str | None:
@@ -8650,9 +9966,10 @@ def _call_slip_grant_body(ident: identity.Identity, persona: str | None,
     caller off `issue_items` before this is called, since that table is not
     this function's to query — wins when set; otherwise `persona`'s agent
     definition's `model` pin, when `persona` names one that resolves AND
-    falls inside `ident`'s bound dispatch profile (`_resolve_persona`,
-    issue_01M35QG0VANA5P1XE3PH6A7PS4); otherwise `_MODEL_NOT_RESOLVED`,
-    exactly what every caller saw before either source existed.
+    falls inside `ident`'s bound dispatch profile and, outside the shared
+    roster's projects, its crew's read scope (`_resolve_persona`, issue_01M35QG0VANA5P1XE3PH6A7PS4); otherwise
+    `_MODEL_NOT_RESOLVED`, exactly what every caller saw before either
+    source existed.
 
     **`_do_checkout`, this function's one caller, passes `model_choice=None`
     here and applies that half of the order itself, after the call, from
@@ -9135,32 +10452,20 @@ def _do_checkout(ident, item_id: str, owner: str, run_id, with_lease_body: bool,
              now.isoformat(" "), note))
         slip_id = None
         if with_lease_body:
-            # MINTED IN THE SAME TRANSACTION AS THE CLAIM AND THE LEASE,
-            # deliberately unlike the briefing below. A checkout whose slip
-            # fails to insert is not a degraded checkout, it is an unusable
-            # one: the caller would hold the fence, be unable to retry (the
-            # item is claimed by itself), and have no credential for the
-            # thing the slip exists to do. The briefing degrades because
-            # advice is optional; a credential is not. So the mint is atomic
-            # with the claim — either the caller gets a usable checkout or
-            # nothing, and a failed mint is cleanly retryable because no lock
-            # was taken.
-            # TRANSLATED TO A TYPED FAILURE HERE, still inside the transaction
-            # and before `conn.commit()`, so raising costs the claim and lease
-            # nothing — they roll back with the failed insert. The translation
-            # is what lets `_checkout` answer with a named, retry-safe refusal
-            # instead of an unhandled 500 (reviewer, PR #86).
-            product = item["product"]
             # **THE PER-RUN CAP IS READ HERE, UNDER THE WRITE LOCK**
             # (reviewer, convivy/library#244). `agentctl` enforces it,
-            # including the kill, and the slip keeps it for redemption, so it
-            # is read where no `PUT /ledgers` can commit between the read and
-            # the mint. The reads before `lease.take()` are autocommit, each
-            # its own snapshot, so reading it there could store a cap a human
-            # had already changed. `ledger_product` (resolved above, before
-            # the capped-ledger refusal) is reused rather than resolving
-            # `product` a second time — the two are the same item, read
-            # before the same lock.
+            # including the kill, and a minted slip keeps it for redemption,
+            # so it is read where no `PUT /ledgers` can commit between the
+            # read and the mint. The reads before `lease.take()` are
+            # autocommit, each its own snapshot, so reading it there could
+            # store a cap a human had already changed. `ledger_product`
+            # (resolved above, before the capped-ledger refusal) is reused
+            # rather than resolving `product` a second time — the two are
+            # the same item, read before the same lock. Refreshed on every
+            # lease-body checkout, a card-authenticated one included, which
+            # mints no slip but still returns this `grant` to the caller
+            # (reviewer, run-a83dd0a0): a stale `None` here would answer a
+            # card's checkout with no cap on a project that has one.
             grant["budget"]["cap_usd"] = _per_run_cap_usd(conn, ledger_product)
             # **`model_choice` IS RE-READ HERE TOO, OFF `locked`, UNDER THE
             # SAME WRITE LOCK** (security-reviewer, convivy/library#249).
@@ -9171,16 +10476,45 @@ def _do_checkout(ident, item_id: str, owner: str, run_id, with_lease_body: bool,
             # before the grant was first built would miss it. An unset
             # `model_choice` on `locked` leaves `grant["model"]` exactly as
             # `_call_slip_grant_body` resolved it above, from the persona's
-            # pin or the placeholder.
+            # pin or the placeholder. Same reach as the cap refresh above:
+            # every lease-body checkout, not only the ones that mint.
             if locked["model_choice"]:
                 grant["model"] = locked["model_choice"]
-            try:
-                slip_id = call_slips.mint(conn, item_id=item_id,
-                                          product=product,
-                                          claim_owner_label=owner,
-                                          grant=grant, crew=ident.crew)
-            except Exception as e:
-                raise call_slips.MintFailed(str(e)) from e
+            # **A CHECKOUT PRESENTED ON A CARD MINTS NO SLIP**
+            # (library/specs/library-card-credential-and-revocation-plan §3):
+            # a card already IS a credential, and a second slip minted under
+            # it could be redeemed into a second card that outlives the
+            # first card's revocation — the exact bypass revocation exists
+            # to close. Only the mint itself is gated on the caller's kind;
+            # the cap and model refresh above apply regardless, so the
+            # `grant` this card's checkout returns below is current either
+            # way.
+            if ident.kind != "library_card":
+                # MINTED IN THE SAME TRANSACTION AS THE CLAIM AND THE LEASE,
+                # deliberately unlike the briefing below. A checkout whose
+                # slip fails to insert is not a degraded checkout, it is an
+                # unusable one: the caller would hold the fence, be unable to
+                # retry (the item is claimed by itself), and have no
+                # credential for the thing the slip exists to do. The
+                # briefing degrades because advice is optional; a credential
+                # is not. So the mint is atomic with the claim — either the
+                # caller gets a usable checkout or nothing, and a failed mint
+                # is cleanly retryable because no lock was taken.
+                # TRANSLATED TO A TYPED FAILURE HERE, still inside the
+                # transaction and before `conn.commit()`, so raising costs
+                # the claim and lease nothing — they roll back with the
+                # failed insert. The translation is what lets `_checkout`
+                # answer with a named, retry-safe refusal instead of an
+                # unhandled 500 (reviewer, PR #86).
+                product = item["product"]
+                try:
+                    slip_id = call_slips.mint(conn, item_id=item_id,
+                                              product=product,
+                                              claim_owner_label=owner,
+                                              grant=grant, crew=ident.crew,
+                                              entity=ident.entity)
+                except Exception as e:
+                    raise call_slips.MintFailed(str(e)) from e
         conn.commit()
         fresh = conn.execute("SELECT * FROM issue_items WHERE id = ?",
                              (item_id,)).fetchone()
@@ -9255,6 +10589,13 @@ async def redeem_token(request: Request):
     **The card pins `Library-Protocol` at redemption**, read from
     `request.state.protocol_version` — set by `negotiate_version` before any
     route runs — for the card's lifetime (contract §1).
+
+    **`entity`, optional, binds the account through redemption** (contract
+    §2.7): for a slip minted with one, a body naming no entity or a
+    different one, or a redeeming credential whose own entity differs, is
+    refused 403 `entity_mismatch` before the slip is consumed — naming
+    neither entity. A slip minted with no entity redeems as today, whatever
+    the body says.
     """
     ident, err = _identify(request)
     if err:
@@ -9282,10 +10623,13 @@ async def redeem_token(request: Request):
     if not isinstance(slip_id, str) or not slip_id.strip():
         return refusals.refuse(400, "slip_id must be a non-empty string")
     slip_id = store.clip(slip_id.strip(), store.MAX_IDENT)
+    entity = payload.get("entity")
+    if entity is not None and not isinstance(entity, str):
+        return refusals.refuse(400, f"entity: must be a string, got {entity!r}")
     try:
         result = await run_in_threadpool(
             _do_redeem, ident, slip_id, request.state.protocol_version,
-            machine)
+            machine, entity)
     except store.WritesDisabled as e:
         return refusals.refuse(503, "the Library is not the write path yet",
                                hint=str(e))
@@ -9299,17 +10643,58 @@ async def redeem_token(request: Request):
     return JSONResponse(status_code=status, content=body)
 
 
-def _do_redeem(ident, slip_id: str, protocol_version: int, machine: str):
+def _do_redeem(ident, slip_id: str, protocol_version: int, machine: str,
+               entity: str | None = None):
+    # **`BEGIN IMMEDIATE` BEFORE EVEN THE FIRST READ** (library/specs/
+    # library-card-credential-and-revocation-plan §5): this is the
+    # transaction the hard-cap refusal below needs to serialize against
+    # `store.record_spend`'s own `BEGIN IMMEDIATE` — either this redemption
+    # commits first and the crossing revokes the card it just issued, or
+    # the crossing commits first and this redemption sees the capped
+    # ledger and refuses.
     conn = store.connect_rw()
     try:
+        conn.execute("BEGIN IMMEDIATE")
         slip = call_slips.get(conn, slip_id)
         if slip is None or not identity.in_scope(ident, slip["product"]):
+            conn.rollback()
             return 404, {"error": "no such call slip"}
         if not call_slips.is_redeemable(slip):
+            conn.rollback()
             return 409, {"error": "this call slip has expired",
                         "hint": "a call slip is minted fresh at every "
                                 "checkout; check the item out again for a "
                                 "new one"}
+        # **CONTRACT §2.7: "a body whose entity is absent or differs from
+        # the slip's" is refused, and so is a redeeming credential with its
+        # own, different entity.** Both before the slip is consumed, naming
+        # neither entity. A slip minted with no entity (every slip today)
+        # ignores `entity` entirely, redeeming exactly as before this
+        # section. A redeeming credential with no entity of its own is
+        # never refused by the second half of this check — an approved
+        # client or a re-minted fleet-wide credential still redeems.
+        slip_entity = slip["entity"]
+        if slip_entity is not None and (
+                entity != slip_entity
+                or (ident.entity is not None and ident.entity != slip_entity)):
+            conn.rollback()
+            return 403, {"error": "the slip belongs to another entity",
+                        "reason": "entity_mismatch"}
+        # **THE HARD-CAP REFUSAL, BEFORE THE SLIP IS CONSUMED BELOW** (§5).
+        # Reuses `_refuse_on_capped_ledger` for the same `ledger` body
+        # shape checkout already refuses with, but acts on it only for
+        # `hard_cap` — a soft-capped ledger must not refuse a redemption,
+        # because the grant was already made at the checkout that minted
+        # this slip. THE SAME FILTER LEAVES A `subscription_cap` REFUSAL
+        # OUT TOO, deliberately: platform/decisions/0109 names only checkout
+        # among the places that stop on that crossing, and redeeming mints
+        # no new admission — see `_refuse_on_capped_ledger`'s own
+        # `subscription_cap` paragraph.
+        capped = _refuse_on_capped_ledger(
+            conn, store.ledger_scope_name(slip["product"]))
+        if capped is not None and capped[1]["ledger"]["cap"] == "hard_cap":
+            conn.rollback()
+            return capped
         redeemed = call_slips.redeem(conn, slip_id)
         if redeemed is None:
             conn.rollback()
@@ -10567,9 +11952,12 @@ async def create_signal(request: Request):
     # questions in that state would turn a polite "not the write path yet" into
     # an unhandled error over a file that has no reason to exist yet.
     if store.WRITES_ENABLED:
-        private = await run_in_threadpool(projects.private_repos)
-        crew_names = await run_in_threadpool(projects.private_crew_names)
-        if private is None or crew_names is None:
+        # `_black_box_names()` is the one definition of this union (library
+        # epic E46) — `private_repos()`, `private_crew_names()` and
+        # `black_box_registration_crews()` together, fetched once rather
+        # than the two separate checks this route used to run.
+        black_box = await _black_box_names()
+        if black_box is None:
             return refusals.refuse(
                 503, "the project registry could not be read, so a "
                      "black-box crew cannot be told apart from an ordinary "
@@ -10580,8 +11968,7 @@ async def create_signal(request: Request):
         resolved = await run_in_threadpool(projects.resolve, product)
         if resolved:
             names.add(resolved.strip().casefold())
-        # CHECKED AGAINST THE UNION of `private_repos()` and
-        # `private_crew_names()`, not `private_crew_names()` alone.
+        # CHECKED AGAINST THE WHOLE UNION, not `private_crew_names()` alone.
         # `private_crew_names()` only counts a project whose `private` value
         # is exactly `True`, while `private_repos()` accepts any truthy
         # value (`"true"`, `1`); dropping `private_repos()` would let a
@@ -10597,17 +11984,14 @@ async def create_signal(request: Request):
         # `product: "exampleco.com"` passed this guard and stored a row
         # before `private_crew_names()` was added here (security-reviewer,
         # PR #172, following PR #160's finding on `reference_admission.py`).
-        if names & (private | crew_names):
+        # A crew that registered ITSELF as a black box is one whether or not
+        # the project registry's `private` flag also says so — the two are
+        # independent declarations of the same fact, which is why both are
+        # in the one union `_black_box_names()` returns.
+        if names & black_box:
             # SAME 404 THE SCOPE CHECK JUST RETURNED. Answering a black-box
             # product differently from an out-of-scope one would make this
             # route an oracle for which crews are registered as black boxes.
-            return refusals.not_found()
-
-        # A crew that registered ITSELF as a black box is one whether or not
-        # the project registry's `private` flag also says so — the two are
-        # independent declarations of the same fact.
-        registered = await run_in_threadpool(store.black_box_registration_crews)
-        if names & registered:
             return refusals.not_found()
 
     for field in ("source", "kind", "actor"):
@@ -10837,8 +12221,8 @@ async def create_signal(request: Request):
     # 400 naming the product would map any private repository to its product
     # for any holder of `signal.create` (security-reviewer, PR #262 round 1).
     # A private or black-box product gets the same 404 the checks above
-    # answer with, tested against the same union they use: `private` and
-    # `crew_names` are theirs, read under the same `WRITES_ENABLED` gate.
+    # answer with, tested against the same `black_box` set they use, read
+    # under the same `WRITES_ENABLED` gate.
     #
     # **THE ROW STORES THE DERIVED SLUG, NEVER THE CALLER'S SPELLING**, the
     # way `_review_record_product` does (reviewer, PR #262 round 1). A
@@ -10862,9 +12246,7 @@ async def create_signal(request: Request):
                        if isinstance(repo, str) and repo.strip() else None)
             if derived is None:
                 return refusals.not_found()
-            hidden = (derived.strip().casefold() in (private | crew_names)
-                      or derived.strip().casefold() in await run_in_threadpool(
-                          store.black_box_registration_crews))
+            hidden = derived.strip().casefold() in black_box
             if hidden or not identity.in_scope(ident, derived):
                 return refusals.not_found()
             if await run_in_threadpool(projects.resolve, product) != derived:
@@ -11133,6 +12515,79 @@ def _can_return_existing(ident, existing: dict) -> bool:
     return True
 
 
+# The parameter `GET /signals` and `/signals/facets` both gain at protocol
+# minor 1.1 (contract §3.8). Named once so the two routes cannot drift onto
+# different allowed values the way `_customer_wall`'s three independent
+# comparisons once did.
+ARCHIVED_VALUES = frozenset({"exclude", "include", "only"})
+ARCHIVED_DEFAULT = "exclude"
+
+
+def _archived_param(request: Request) -> tuple[str, JSONResponse | None]:
+    """The `archived` list filter's value, or a refusal for one outside
+    `ARCHIVED_VALUES`.
+
+    **Reached only once the caller's allowed-parameter set already includes
+    `archived`** — a caller at protocol minor 0 never gets here, because
+    `_reject_unknown_params` refuses the parameter by name first, with a
+    hint naming the minor that accepts it. This function only decides the
+    value once the parameter is already allowed.
+    """
+    raw = request.query_params.get("archived", ARCHIVED_DEFAULT)
+    if raw not in ARCHIVED_VALUES:
+        return "", refusals.refuse(
+            400, "archived is not a supported value",
+            hint="exclude, include or only", archived=raw,
+            supported=sorted(ARCHIVED_VALUES))
+    return raw, None
+
+
+def _archived_meta_filter_conflict(
+        request: Request, archived: str) -> JSONResponse | None:
+    """`repo` reads `json_extract(meta, '$.repo')` (`_signal_filters`), and
+    the catalogue arm `store.signals_source(include_archived=True)` builds
+    always selects `NULL AS meta` — so `repo` combined with `archived=
+    include`/`only` can never match a single archived row, and a caller
+    would get a page that looks complete while silently never showing one.
+    Refused rather than silently incomplete. `kind`, `source`, `stream`,
+    `product` and `unreferenced_by` (`_signal_filters`'s other filters)
+    read ordinary columns or `refs`, all of which the catalogue arm carries
+    unchanged, so none of them need this check.
+    """
+    if archived == "exclude":
+        return None
+    if request.query_params.getlist("repo"):
+        return refusals.refuse(
+            400, "repo cannot be combined with archived=include or "
+                 "archived=only",
+            hint="archived rows carry no meta for repo to match — send "
+                 "archived=exclude or drop repo",
+            repo=request.query_params.getlist("repo"), archived=archived)
+    return None
+
+
+def _signals_source_for_archived(archived: str, extra_predicate: str = "",
+                                 *, hot_indexed_by: str = "") -> tuple[str, str]:
+    """`(source, extra_where)` for the given `archived` value — the one
+    place `GET /signals` and `/signals/facets` decide which of
+    `store.signals_source`'s arms they need.
+
+    `exclude` reads exactly the two-arm source every other caller reads,
+    with no `archived` column at all, so a live row's shape is untouched.
+    `include` and `only` both need the third, catalogue arm, since telling
+    an archived row from a live one again means reading the literal
+    `archived` column that arm alone sets to `1`; `only` adds the predicate
+    that keeps just those rows, rather than a second, narrower source,
+    since `signals_source` always unions whole arms and never fewer.
+    """
+    if archived == "exclude":
+        return store.signals_source(
+            extra_predicate, hot_indexed_by=hot_indexed_by), ""
+    source = store.signals_source(
+        extra_predicate, hot_indexed_by=hot_indexed_by, include_archived=True)
+    return source, " AND archived = 1" if archived == "only" else ""
+
+
 @app.get("/signals")
 async def list_signals(request: Request):
     ident, err = _identify(request)
@@ -11140,9 +12595,20 @@ async def list_signals(request: Request):
         return err
     if not identity.authorized(ident, "signal.read"):
         return refusals.forbidden("signal.read")
-    if (err := _reject_unknown_params(request, {
-            "kind", "source", "stream", "product", "repo", "unreferenced_by",
-            "since", "limit", "offset", "order", "cursor"})):
+    allowed_params = {
+        "kind", "source", "stream", "product", "repo", "unreferenced_by",
+        "since", "limit", "offset", "order", "cursor"}
+    minor = request.state.protocol_minor
+    if minor >= 1:
+        allowed_params |= {"archived"}
+    if (err := _reject_unknown_params(
+            request, allowed_params,
+            minor_locked={"archived": "Library-Protocol: 1.1"})):
+        return err
+    archived, err = _archived_param(request)
+    if err:
+        return err
+    if (err := _archived_meta_filter_conflict(request, archived)):
         return err
     since_clause, since_params, err = _since_clause(request)
     if err:
@@ -11158,6 +12624,9 @@ async def list_signals(request: Request):
                  "name cannot reach the query",
             order=order_param, supported=sorted(SIGNAL_ORDER_CLAUSES))
     order_clause = SIGNAL_ORDER_CLAUSES[order_param or DEFAULT_SIGNAL_ORDER]
+    black_box, err = await _reader_black_box_names(ident)
+    if err:
+        return err
     where, params = "WHERE 1 = 1", []
     scope, scope_params = _scope_clause(ident)
     where += scope
@@ -11181,7 +12650,18 @@ async def list_signals(request: Request):
     post_draft_wall, post_draft_params = _post_draft_wall(ident)
     where += post_draft_wall
     params += post_draft_params
-    where, params = _signal_filters(request, where, params, ident)
+    # A `reader` sees no black-box crew's signal (library epic E46) — a
+    # no-op for every other kind, since `black_box` is empty for them. The
+    # matching `is_reader_black_box_product` SQL function is registered on
+    # `conn`, below, inside `_read`.
+    where += _reader_signal_wall(black_box)
+    # **OFF THE EVENT LOOP** (reviewer, PR #388 round 1): the `unreferenced_by`
+    # branch opens its own sqlite connection to check `depository_catalogue_
+    # exists()`, so the whole call goes through `run_in_threadpool` rather
+    # than running synchronous file I/O on the loop every other DB touch in
+    # this route already avoids.
+    where, params = await run_in_threadpool(
+        _signal_filters, request, where, params, ident, black_box)
     where += since_clause
     params += since_params
     # **A CURSOR AND AN OFFSET ARE TWO ANSWERS TO ONE QUESTION**, so taking both
@@ -11207,6 +12687,9 @@ async def list_signals(request: Request):
     def _read():
         conn = store.connect()
         try:
+            # Binds `is_reader_black_box_product` for the wall `where` already
+            # carries, above — a no-op when `black_box` is empty.
+            _register_reader_signal_wall(conn, black_box)
             # **TWO-TIER SOURCE, ALWAYS** (archives-cold-tier.md §1 row 4) — this
             # route pages and counts across the whole set, so cold must be
             # attached and read unconditionally, not only once a hot miss is
@@ -11217,12 +12700,14 @@ async def list_signals(request: Request):
             if reason:
                 return None, None, refusals.refuse(
                     503, f"the archive tier is unavailable: {reason}")
-            source = store.signals_source()
+            source, archived_where = _signals_source_for_archived(archived)
+            scoped_where = where + archived_where
             total = conn.execute(
-                f"SELECT COUNT(*) FROM {source} AS signals {where}",
+                f"SELECT COUNT(*) FROM {source} AS signals {scoped_where}",
                 params).fetchone()[0]
             rows = conn.execute(
-                f"SELECT * FROM {source} AS signals {where} ORDER BY {order_clause} "
+                f"SELECT * FROM {source} AS signals {scoped_where} "
+                f"ORDER BY {order_clause} "
                 f"LIMIT ? OFFSET ?", [*params, limit, 0 if cursor else offset]).fetchall()
         finally:
             conn.close()
@@ -11242,7 +12727,19 @@ async def list_signals(request: Request):
     # write restriction is decorative. `_customer_wall` cannot cover it, because
     # a human may be attested on an `internal`-class capture.
     reveal = identity.authorized(ident, "signal.customer")
-    body = {"signals": [store.signal_dict(r, reveal_human=reveal) for r in rows],
+    # **`archived` TRAVELS ON EVERY ROW ONLY FROM MINOR 1.1 ON** (contract
+    # §3.8) — a minor-0 caller must keep seeing exactly today's shape, with
+    # no `archived` key at all, so `signal_dict`'s own `archived=None`
+    # default is what runs for it. At 1.1 every row gets an explicit `True`
+    # or `False`; `archived` (the query param's value) is `"exclude"` unless
+    # `include`/`only` asked for the catalogue arm, which is the only case
+    # where a row's own literal `archived` column can read `1`.
+    def _dict_for(row):
+        if minor < 1:
+            return store.signal_dict(row, reveal_human=reveal)
+        row_archived = bool(row["archived"]) if archived != "exclude" else False
+        return store.signal_dict(row, reveal_human=reveal, archived=row_archived)
+    body = {"signals": [_dict_for(r) for r in rows],
             "count": len(rows), "total": total,
             "truncated": len(rows) < total}
     if cursor:
@@ -11326,6 +12823,9 @@ async def search_signals(request: Request):
     limit, offset, err = _page(request)
     if err:
         return err
+    black_box, err = await _reader_black_box_names(ident)
+    if err:
+        return err
     ok, why = vectors.available(store.DB_PATH)
     if not ok:
         # 503 rather than 500: the request is well-formed and this build cannot
@@ -11346,6 +12846,9 @@ async def search_signals(request: Request):
             hint="the deterministic /signals list is unaffected")
     conn = vectors.connect(store.DB_PATH)
     try:
+        # Binds `is_reader_black_box_product`, for the wall ANDed into
+        # `scoped_where` below — a no-op when `black_box` is empty.
+        _register_reader_signal_wall(conn, black_box)
         # **THE WINDOW COVERS offset + limit, NOT limit.** An earlier version
         # validated `offset` and then discarded it, so every page was the first
         # one and nothing said so (reviewer, PR #2) — the opposite of this file's
@@ -11403,6 +12906,9 @@ async def search_signals(request: Request):
         post_draft_wall, post_draft_params = _post_draft_wall(ident)
         scoped_where += post_draft_wall
         scoped_params += post_draft_params
+        # Same boundary again, for a black-box crew and a `reader` (library
+        # epic E46) — a no-op when `black_box` is empty.
+        scoped_where += _reader_signal_wall(black_box)
         where, params = scoped_where, list(scoped_params)
         # **`source` IS REPEATABLE AND `product` IS NOT, matching `GET /signals`**
         # (`_signal_filters`), so one parameter does not mean two things across
@@ -11589,11 +13095,25 @@ async def signal_facets(request: Request):
         return err
     if not identity.authorized(ident, "signal.read"):
         return refusals.forbidden("signal.read")
-    if (err := _reject_unknown_params(request, {
-            "kind", "source", "stream", "product", "repo",
-            "unreferenced_by", "since"})):
+    allowed_params = {
+        "kind", "source", "stream", "product", "repo",
+        "unreferenced_by", "since"}
+    minor = request.state.protocol_minor
+    if minor >= 1:
+        allowed_params |= {"archived"}
+    if (err := _reject_unknown_params(
+            request, allowed_params,
+            minor_locked={"archived": "Library-Protocol: 1.1"})):
+        return err
+    archived, err = _archived_param(request)
+    if err:
+        return err
+    if (err := _archived_meta_filter_conflict(request, archived)):
         return err
     since_clause, since_params, err = _since_clause(request)
+    if err:
+        return err
+    black_box, err = await _reader_black_box_names(ident)
     if err:
         return err
     where, params = "WHERE 1 = 1", []
@@ -11609,7 +13129,19 @@ async def signal_facets(request: Request):
     post_draft_wall, post_draft_params = _post_draft_wall(ident)
     where += post_draft_wall
     params += post_draft_params
-    where, params = _signal_filters(request, where, params, ident)
+    # Same boundary again, for a black-box crew and a `reader` (library
+    # epic E46) — a no-op when `black_box` is empty. It must inflate
+    # nothing here either: not `total`, not `by_kind`, not `products`, for
+    # the same disclosure reason the comment above names for a private
+    # handoff and a post_draft.
+    where += _reader_signal_wall(black_box)
+    # **OFF THE EVENT LOOP** (reviewer, PR #388 round 1): the `unreferenced_by`
+    # branch opens its own sqlite connection to check `depository_catalogue_
+    # exists()`, so the whole call goes through `run_in_threadpool` rather
+    # than running synchronous file I/O on the loop every other DB touch in
+    # this route already avoids.
+    where, params = await run_in_threadpool(
+        _signal_filters, request, where, params, ident, black_box)
     where += since_clause
     params += since_params
 
@@ -11622,23 +13154,29 @@ async def signal_facets(request: Request):
     def _build():
         conn = store.connect()
         try:
+            # Binds `is_reader_black_box_product`, for the wall `where`
+            # already carries, above — a no-op when `black_box` is empty.
+            _register_reader_signal_wall(conn, black_box)
             # Two-tier source, always (archives-cold-tier.md §1 row 6) — these
             # are aggregates over the whole set `GET /signals` would page.
             reason = store.attach_cold_or_reason(conn, readonly=True)
             if reason:
                 return None, refusals.refuse(
                     503, f"the archive tier is unavailable: {reason}")
-            source = store.signals_source()
+            source, archived_where = _signals_source_for_archived(archived)
+            scoped_where = where + archived_where
             total = conn.execute(
-                f"SELECT COUNT(*) FROM {source} AS signals {where}",
+                f"SELECT COUNT(*) FROM {source} AS signals {scoped_where}",
                 params).fetchone()[0]
             embedded = conn.execute(
-                f"SELECT COUNT(*) FROM {source} AS signals {where} "
+                f"SELECT COUNT(*) FROM {source} AS signals {scoped_where} "
                 f"AND embedded_at IS NOT NULL", params).fetchone()[0]
-            by_source = _signal_facet_counts(conn, source, "source", where, params)
-            by_kind = _signal_facet_counts(conn, source, "kind", where, params)
+            by_source = _signal_facet_counts(
+                conn, source, "source", scoped_where, params)
+            by_kind = _signal_facet_counts(
+                conn, source, "kind", scoped_where, params)
             products = conn.execute(
-                f"SELECT DISTINCT product FROM {source} AS signals {where} "
+                f"SELECT DISTINCT product FROM {source} AS signals {scoped_where} "
                 f"ORDER BY product", params).fetchall()
         finally:
             conn.close()
@@ -12062,6 +13600,12 @@ async def pr_state_latest(request: Request):
     Bosun captured before agent-platform#1112 started writing them. A
     client that predates this change sees four extra keys and nothing
     else different.
+
+    **`labels` is additive the same way (CQ·268).** It is the PR's label
+    names, sorted, read straight from `meta` and served as stored; the
+    Bosun's `pr-state-capture` writes it from 2026-11-11 (CQ·682), so a row
+    captured before then serves `null`. Deck reads `hold` from it, which
+    `agentctl pr-hold` sets, to draw a held PR without a Merge button.
     """
     ident, err = _identify(request)
     if err:
@@ -12199,6 +13743,12 @@ async def pr_state_latest(request: Request):
             "review_decision": meta.get("review_decision"),
             "created_at": meta.get("created_at"),
             "merged_at": meta.get("merged_at"),
+            # Additive under Library-Protocol 1 (CQ·268): the PR's label
+            # names, sorted, which `pr-state-capture` writes to `meta` from
+            # 2026-11-11 (CQ·682). Deck reads `hold` from it to draw a held
+            # PR without a Merge button. `null` on a row captured before
+            # then, the same way the four fields above are.
+            "labels": meta.get("labels"),
             "ci_conclusion": ci["conclusion"] if ci else None,
             "ci_workflow": ci["workflow"] if ci else None,
             "ci_run_url": ci["run_url"] if ci else None,
@@ -12703,6 +14253,7 @@ _STORAGE_THRESHOLD_PARAMS = {
     "threshold_bytes_hot": storage_report.TIER_HOT,
     "threshold_bytes_cold": storage_report.TIER_COLD,
     "threshold_bytes_vectors": storage_report.TIER_VECTORS,
+    "threshold_bytes_depository": storage_report.TIER_DEPOSITORY,
 }
 
 
@@ -12890,9 +14441,10 @@ async def signal_storage(request: Request):
 
     `window_days` (default `storage_report.DEFAULT_GROWTH_WINDOW_DAYS`,
     bounded like every other window in this file) sets how far back the
-    ingestion measurement looks. `threshold_bytes_hot`, `threshold_bytes_cold`
-    and `threshold_bytes_vectors` are each optional: pass one to get that
-    tier's `threshold_date`, a crossing date computed against a number this
+    ingestion measurement looks. `threshold_bytes_hot`, `threshold_bytes_cold`,
+    `threshold_bytes_vectors` and `threshold_bytes_depository` are each
+    optional: pass one to get that tier's `threshold_date`, a crossing date
+    computed against a number this
     route does not invent — see the module docstring for why none is
     built in.
     """
@@ -13214,6 +14766,18 @@ async def _readable_signal(ident, signal_id: str):
     freshness signature, so the one call this makes, when a row's `kind` is
     a handoff, runs through `run_in_threadpool` rather than on the event
     loop this coroutine is otherwise still running on.
+
+    **A THIRD TIER, THE DEPOSITORY'S CATALOGUE, ON A MISS IN BOTH**
+    (archives-depository.md §3, Depository slice 3). Every scope and wall
+    check below runs on the CATALOGUE row first, exactly as it runs on a
+    hot or cold row — a caller who cannot see the row gets its ordinary
+    404 without the volume ever being touched (archives-depository.md §3:
+    "Scope and wall checks run on the catalogue row before any volume
+    fetch"). Only once every check passes does this fetch the volume, and
+    only then can it fail with something other than 404: an uncached
+    archived row whose volume cannot be fetched answers 503, never 404
+    (§6 decision 2) — the row is known to exist, so refusing is honest and
+    "not found" would not be.
     """
     if not identity.authorized(ident, "signal.read"):
         return None, refusals.forbidden("signal.read")
@@ -13223,17 +14787,35 @@ async def _readable_signal(ident, signal_id: str):
             "SELECT * FROM signals WHERE id = ?", [signal_id]).fetchone()
         # **HOT FIRST, THEN COLD ON A MISS** (archives-cold-tier.md §1 row
         # 1) — most ids resolve in the hot file, which leaves the cold file
-        # unattached, as the build plan's "attached on demand" says. A miss
-        # that cannot attach cold answers 503, never 404 — a genuine 404
-        # only comes from a miss in BOTH tiers.
+        # unattached, as the build plan's "attached on demand" says.
+        #
+        # **A COLD-ATTACH FAILURE DOES NOT PRE-EMPT THE CATALOGUE**
+        # (reviewer, PR #388 round 1): the Depository exists precisely so
+        # an archived row's availability stops depending on cold's health
+        # (archives-depository.md §3), so a `reason` here only means cold
+        # itself could not be consulted — the catalogue, a third and
+        # independent tier, still gets its own look below, matching
+        # `_ack_visible`'s own `if row is None and attach_cold_or_reason(...)
+        # is None:` (an `and` that merely skips the cold query on failure).
+        # Only a miss in cold (or a failed attach) AND the catalogue
+        # answers the cold-tier 503 — a genuine 404 still needs a miss in
+        # every tier.
+        cold_reason = None
         if row is None:
-            reason = store.attach_cold_or_reason(conn, readonly=True)
-            if reason:
+            cold_reason = store.attach_cold_or_reason(conn, readonly=True)
+            if cold_reason is None:
+                row = conn.execute(
+                    "SELECT * FROM cold.signals WHERE id = ?",
+                    [signal_id]).fetchone()
+        catalogue_row = None
+        if row is None:
+            catalogue_row = store.catalogue_row_or_absent(
+                conn, "SELECT * FROM depository_catalogue WHERE id = ?",
+                [signal_id])
+            row = catalogue_row
+            if row is None and cold_reason:
                 return None, refusals.refuse(
-                    503, f"the archive tier is unavailable: {reason}")
-            row = conn.execute(
-                "SELECT * FROM cold.signals WHERE id = ?",
-                [signal_id]).fetchone()
+                    503, f"the archive tier is unavailable: {cold_reason}")
     finally:
         conn.close()
     if row is None or not identity.in_scope(ident, row["product"]):
@@ -13252,6 +14834,42 @@ async def _readable_signal(ident, signal_id: str):
         # here would confirm a draft exists to an identity that may not know
         # it does.
         return None, refusals.not_found()
+    # A BLACK-BOX CREW'S SIGNAL ANSWERS THE SAME 404, FOR A `reader`
+    # (library epic E46) — the single-row counterpart of `_reader_signal_
+    # wall` above. Refuses the whole request (503) rather than guessing,
+    # for `_reader_black_box_names`'s own reason, when the registry cannot
+    # be read.
+    if ident.kind == "reader":
+        black_box = await _black_box_names()
+        if black_box is None:
+            return None, refusals.refuse(
+                503, "the project registry could not be read, so a "
+                     "black-box crew cannot be told apart from an ordinary "
+                     "one, and this reader's request is refused rather "
+                     "than served unfiltered",
+                hint="retry once the registry at the configured path is "
+                     "readable again")
+        if _is_black_box_product(row["product"], black_box):
+            return None, refusals.not_found()
+    if catalogue_row is not None:
+        try:
+            full_row = await run_in_threadpool(
+                store.depository_signal_by_id, signal_id,
+                catalogue_row["volume_id"])
+        except store.DepositoryUnavailable:
+            # The fixed message only — never `exc`'s own text, which for
+            # some causes is already safe but for others (store.py's own
+            # "does not contain signal" case) carries ids that belong in
+            # the service log, not the response (security-reviewer, PR
+            # #388 round 2).
+            return None, refusals.refuse(
+                503, "the archive's Depository is unavailable")
+        # A plain dict, not the `sqlite3.Row` `full_row` already is: `get_
+        # signal_blob`'s own volume fallback needs `volume_id`, which the
+        # volume's own `signals` table carries no column for (it is the
+        # catalogue's own column, known before the volume was ever
+        # opened), and a `sqlite3.Row` cannot take an extra key.
+        row = {**dict(full_row), "volume_id": catalogue_row["volume_id"]}
     return row, None
 
 
@@ -13301,9 +14919,29 @@ async def get_signal_blob(signal_id: str, request: Request):
         # not a caller error.
         return refusals.refuse(500, "this signal's blob_ref is malformed")
     except FileNotFoundError:
-        return refusals.refuse(
-            404, "this signal's blob is missing from storage",
-            hint="the row exists but its blob was never written, or was lost")
+        # **THE LOCAL BLOB STORE FIRST, THEN THE VOLUME** (archives-
+        # depository.md §3): an archived row's blob may still be local —
+        # not yet quarantined and discarded (§3 step 8) — so the local
+        # miss above is tried first regardless; only a row this slice's
+        # `_readable_signal` actually fetched from a volume carries
+        # `volume_id`, so a live row's missing blob still answers its
+        # ordinary 404 here, unchanged.
+        if "volume_id" not in row.keys():
+            return refusals.refuse(
+                404, "this signal's blob is missing from storage",
+                hint="the row exists but its blob was never written, or was lost")
+        try:
+            content = await run_in_threadpool(
+                store.depository_blob, ref, row["volume_id"])
+        except store.DepositoryUnavailable:
+            # The fixed message only — never `exc`'s own text; see
+            # `_readable_signal`'s own identical except clause above.
+            return refusals.refuse(
+                503, "the archive's Depository is unavailable")
+        except FileNotFoundError:
+            return refusals.refuse(
+                404, "this signal's blob is missing from storage",
+                hint="the row exists but its blob was never written, or was lost")
     try:
         text = content.decode("utf-8")
     except UnicodeDecodeError:
@@ -13433,6 +15071,26 @@ def _audience_clause() -> str:
     return reference.audience_clause(1, expr="d.audience")
 
 
+def _applies_to_clause(alias: str = "") -> str:
+    """A one-line delegation to `reference.applies_to_clause`, not the SQL
+    itself, matching `_audience_clause` beside it: `GET /reference/search`
+    and `GET /reference/documents` both give `docs` the alias `d`, and this
+    is where that gets turned into the `expr` the shared, guarded clause
+    tests.
+    """
+    q = f"{alias}.applies_to" if alias else "applies_to"
+    return reference.applies_to_clause(expr=q)
+
+
+def _applies_to_like(value: str) -> str:
+    """The `%value%` `LIKE` pattern for `_applies_to_clause`'s placeholder.
+    `\\`, `%` and `_` — `LIKE`'s own wildcards — are escaped first, the same
+    escaping `_repo_run_url_like` applies, so a value containing one matches
+    itself literally instead of matching as a wildcard."""
+    escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
 def _bound_scope_clause(ident: identity.Identity, *, alias: str = ""
                         ) -> tuple[str, list] | None:
     """`(clause, params)` ready to AND into a Reference Room query, testing
@@ -13462,20 +15120,97 @@ def _bound_scope_clause(ident: identity.Identity, *, alias: str = ""
         conn.close()
 
 
+def _crew_scope_clause(ident: identity.Identity, *, alias: str = ""
+                       ) -> tuple[str, list] | None:
+    """`(clause, params)` ready to AND into a Reference Room query, testing
+    whether a `docs` row (optionally `alias`-prefixed) falls inside
+    `ident.crew`'s operator-set read scope — or `None` when `ident` names no
+    crew at all, the signal to every caller below that it must not narrow
+    its query on this dimension (platform/decisions/0107, library's
+    read-scope slice 2, CQ·283). A client and an uncarded credential naming
+    no crew keep exactly today's behaviour.
+
+    **FAIL CLOSED ON A NAMED CREW WITH NO STORED SCOPE:** `("(1 = 0)", [])`,
+    never the unscoped corpus — decision 0107's "a crew credential whose
+    crew has no scope gets nothing". `{"all": true}` is the other fail-open
+    case `None` also covers: nothing to AND in, by design rather than
+    omission.
+
+    **READ FRESH ON EVERY CALL**, through `store.crew_reference_scope`'s own
+    connection, never cached on `ident` or across requests, so an
+    operator's `PUT`/`DELETE` of this crew's scope takes effect on this
+    crew's very next request.
+    """
+    if ident.crew is None:
+        return None
+    row = store.crew_reference_scope(ident.crew)
+    if row is None:
+        return "(1 = 0)", []
+    scope = json.loads(row["scope"])
+    if scope.get("all") is True:
+        return None
+    projects = scope["projects"]
+    prefix = f"{alias}." if alias else ""
+    placeholders = ",".join("?" * len(projects))
+    return f"{prefix}project IN ({placeholders})", list(projects)
+
+
+def _read_scope_clause(ident: identity.Identity, *, alias: str = ""
+                       ) -> tuple[str, list] | None:
+    """The full ceiling on a Reference Room query: `_bound_scope_clause` (a
+    card's slip profile) ANDed with `_crew_scope_clause` (the presenting
+    credential's crew's operator-set scope), matching decision 0107's "a
+    carded credential gets both limits, its slip's profile and its crew's
+    scope." `None` only when NEITHER applies, so a crew-less, profile-less
+    credential keeps exactly today's unscoped behaviour; either limit alone
+    narrows to it; both together narrow to their intersection.
+
+    **EVERY READ OF THE KNOWLEDGE BASE ON A CREW'S BEHALF ANDS THIS INTO ITS
+    `docs` QUERY INSTEAD OF `_bound_scope_clause` ALONE**, so the two limits
+    cannot read differently through one route than another. Two callers
+    do not take it as it is. The persona lookup in a call-slip grant
+    (`_resolve_persona`) goes through `_persona_scope_clause`, which exempts
+    the shared roster's definitions from the crew's scope; its docstring says
+    why. `_bound_profile_mismatch` resolves a NAMED dispatch profile
+    (`GET /profiles/{project}/{variant}`, `POST /bundles`) rather than
+    filtering `docs`, so there is no document row for a crew scope to
+    narrow.
+    """
+    parts: list[str] = []
+    params: list = []
+    for clause in (_bound_scope_clause(ident, alias=alias),
+                   _crew_scope_clause(ident, alias=alias)):
+        if clause is not None:
+            c, p = clause
+            parts.append(f"({c})")
+            params.extend(p)
+    if not parts:
+        return None
+    return " AND ".join(parts), params
+
+
 def _scoped_doc_row(conn: sqlite3.Connection, ident: identity.Identity,
-                    doc_id: str, *, columns: str = "*"):
-    """One `docs` row by id, or `None` when it does not exist OR falls
-    outside `ident`'s bound dispatch profile — the same body, byte for byte,
-    so a caller cannot tell the two apart (issue_01M35QG0VANA5P1XE3PH6A7PS4):
-    a document outside the scope IS a document that does not exist, to
-    every caller bound to that scope.
+                    doc_id: str, *, columns: str = "*",
+                    black_box: frozenset[str] = frozenset()):
+    """One `docs` row by id, or `None` when it does not exist, falls
+    outside `ident`'s bound dispatch profile or its crew's read scope, or —
+    passing `black_box`, the set `_reader_black_box_names` already fetched
+    for this request — belongs to a black-box crew (library epic E46). All
+    answer with the same body, byte for byte, so a caller cannot tell them
+    apart (issue_01M35QG0VANA5P1XE3PH6A7PS4): a document outside the scope
+    IS a document that does not exist, to every caller bound to that scope
+    — and so is one in the black-box set, to a `reader`. `black_box` is
+    empty for every caller but a `reader`, so passing it costs every other
+    caller nothing.
     """
     where, params = "id = ?", [doc_id]
-    scope = _bound_scope_clause(ident)
+    scope = _read_scope_clause(ident)
     if scope is not None:
         scope_clause, scope_params = scope
         where += f" AND {scope_clause}"
         params += scope_params
+    _register_reader_reference_wall(conn, black_box)
+    where += _reader_reference_wall(black_box)
     return conn.execute(f"SELECT {columns} FROM docs WHERE {where}",
                         params).fetchone()
 
@@ -13561,7 +15296,7 @@ async def search_reference(request: Request):
         return refusals.forbidden("reference.read")
     if (err := _reject_unknown_params(request, {
             "q", "limit", "offset", "kind", "project", "status",
-            "audience"})):
+            "audience", "applies_to"})):
         return err
     q = (request.query_params.get("q") or "").strip()
     if not q:
@@ -13570,6 +15305,9 @@ async def search_reference(request: Request):
     if len(q) > 2000:
         return refusals.refuse(400, "q is too long", length=len(q))
     limit, offset, err = _page(request)
+    if err:
+        return err
+    black_box, err = await _reader_black_box_names(ident)
     if err:
         return err
     match = reference.build_match(q)
@@ -13607,18 +15345,32 @@ async def search_reference(request: Request):
         # promise that; BM25 has no window, so a filter here is exact.
         where.append(_audience_clause())
         params.append(audience)
-    # **THE BOUND PROFILE IS A CEILING, ANDED IN LAST** — a caller's own
-    # `kind`/`project`/`status`/`audience` filter only narrows within it,
-    # never widens past it (issue_01M35QG0VANA5P1XE3PH6A7PS4). Every
-    # existing credential carries no binding and this adds nothing to its
-    # query.
-    scope = _bound_scope_clause(ident, alias="d")
+    if (applies_to := request.query_params.get("applies_to")):
+        where.append(_applies_to_clause("d"))
+        params.append(_applies_to_like(applies_to))
+    # **THE BOUND PROFILE AND THE CREW'S READ SCOPE ARE A CEILING, ANDED IN
+    # LAST** — a caller's own `kind`/`project`/`status`/`audience`/
+    # `applies_to` filter only narrows within it, never widens past it
+    # (issue_01M35QG0VANA5P1XE3PH6A7PS4; platform/decisions/0107). A
+    # credential with neither carries no binding and this adds nothing to
+    # its query.
+    scope = _read_scope_clause(ident, alias="d")
     if scope is not None:
         scope_clause, scope_params = scope
         where.append(scope_clause)
         params.extend(scope_params)
     clause = (" AND " + " AND ".join(where)) if where else ""
+    # A `reader` sees no black-box crew's document (library epic E46) — a
+    # no-op for every other kind, ANDed in last like the bound profile
+    # ceiling above. Resolved per row, the `docs.project` counterpart of
+    # `_reader_signal_wall` (contract §2.9's 2026-11 correction), so an
+    # alias or a repository name the registry resolves to a black-box
+    # crew's slug is caught here too, not only the slug itself.
+    clause += _reader_reference_wall(black_box, alias="d")
     with reference.reading() as conn:
+        # Binds `is_reader_black_box_project`, for the wall `clause` already
+        # carries, above — a no-op when `black_box` is empty.
+        _register_reader_reference_wall(conn, black_box)
         total = conn.execute(
             "SELECT COUNT(*) FROM docs_fts JOIN docs d ON d.rowid = docs_fts.rowid "
             f"WHERE docs_fts MATCH ?{clause}", params).fetchone()[0]
@@ -13940,13 +15692,13 @@ async def search_all(request: Request):
                 placeholders = ",".join("?" * len(reference.DEFAULT_STATUSES))
                 where.append(f"d.status IN ({placeholders})")
                 params.extend(reference.DEFAULT_STATUSES)
-                # THE BOUND PROFILE IS A CEILING HERE TOO
-                # (issue_01M35QG0VANA5P1XE3PH6A7PS4), the same clause `GET
-                # /reference/search` ANDs in — this merge calls the same
-                # query-building code that route does, which is what keeps
-                # the two from ever disagreeing about what a bound
-                # credential may see.
-                scope = _bound_scope_clause(ident, alias="d")
+                # THE SAME CEILING AS `GET /reference/search` APPLIES HERE
+                # TOO (issue_01M35QG0VANA5P1XE3PH6A7PS4, platform/decisions
+                # /0107): the bound profile AND the crew's read scope,
+                # through `_read_scope_clause`, which is what keeps this
+                # route from ever disagreeing with `/reference/search`
+                # about what a credential may see.
+                scope = _read_scope_clause(ident, alias="d")
                 if scope is not None:
                     scope_clause, scope_params = scope
                     where.append(scope_clause)
@@ -14190,23 +15942,48 @@ async def reference_topics(request: Request):
 
     Registered BEFORE `/reference/documents/{id}` matters not at all here — the
     paths do not collide — but the COUNT does: a topic on one document and a topic
-    on ninety are different facts, and a bare list makes them look alike."""
+    on ninety are different facts, and a bare list makes them look alike.
+
+    **`project` counts only documents whose `project` column equals the
+    value**, the same equality `GET /reference/search` and `GET
+    /reference/documents` apply, narrowing which documents' topics are
+    counted rather than which topics appear in the answer."""
     ident, err = _identify(request)
     if err:
         return err
     if not identity.authorized(ident, "reference.read"):
         return refusals.forbidden("reference.read")
-    if (err := _reject_unknown_params(request, set())):
+    if (err := _reject_unknown_params(request, {"project"})):
         return err
-    # **THE BOUND PROFILE IS A CEILING ON WHICH DOCUMENTS' TOPICS COUNT HERE**
-    # (issue_01M35QG0VANA5P1XE3PH6A7PS4), ANDed into the inner subquery below
-    # — unaliased, matching that subquery's own bare `docs` — so a topic
-    # that exists only on a document outside the bound profile is absent
-    # rather than counted. `None` (no binding) adds nothing to the query.
-    scope = _bound_scope_clause(ident)
+    # `project` narrows the same inner subquery the bound-profile ceiling
+    # and the black-box wall AND into below, unaliased like both — an
+    # ordinary filter, applied before that ceiling, matching `kind` and
+    # `project`'s own ordering on the other two Reference Room routes.
+    project_sql, project_params = "", []
+    if (project := request.query_params.get("project")):
+        project_sql, project_params = " AND project = ?", [project]
+    # **THE BOUND PROFILE AND THE CREW'S READ SCOPE ARE A CEILING ON WHICH
+    # DOCUMENTS' TOPICS COUNT HERE** (issue_01M35QG0VANA5P1XE3PH6A7PS4;
+    # platform/decisions/0107), ANDed into the inner subquery below —
+    # unaliased, matching that subquery's own bare `docs` — so a topic that
+    # exists only on a document outside either ceiling is absent rather
+    # than counted. `None` (neither binding) adds nothing to the query.
+    scope = _read_scope_clause(ident)
     scope_sql = f" AND {scope[0]}" if scope is not None else ""
     scope_params = scope[1] if scope is not None else []
+    # A `reader` counts no black-box crew's topic (library epic E46) — a
+    # no-op for every other kind, ANDed into the same subquery as the
+    # bound-profile ceiling above. Resolved per row (contract §2.9's
+    # 2026-11 correction), the `docs.project` counterpart of
+    # `_reader_signal_wall`.
+    black_box, err = await _reader_black_box_names(ident)
+    if err:
+        return err
+    scope_sql += _reader_reference_wall(black_box)
     with reference.reading() as conn:
+        # Binds `is_reader_black_box_project`, for the wall `scope_sql`
+        # already carries, above — a no-op when `black_box` is empty.
+        _register_reader_reference_wall(conn, black_box)
         # **`json_valid` GUARDS THE JOIN, for the same reason the audience
         # filter below carries one** (security-reviewer, PR #47). A single row
         # whose `topics` column is non-NULL and unparseable makes `json_each`
@@ -14230,10 +16007,12 @@ async def reference_topics(request: Request):
             "(SELECT topics FROM docs WHERE status IN "
             f"({','.join('?' * len(reference.DEFAULT_STATUSES))}) "
             "AND (CASE WHEN json_valid(topics) "
-            f"THEN json_type(topics) = 'array' ELSE 0 END){scope_sql}) "
+            f"THEN json_type(topics) = 'array' ELSE 0 END){project_sql}"
+            f"{scope_sql}) "
             "d, json_each(d.topics) je "
             "GROUP BY je.value ORDER BY n DESC, topic",
-            [*reference.DEFAULT_STATUSES, *scope_params]).fetchall()
+            [*reference.DEFAULT_STATUSES, *project_params,
+             *scope_params]).fetchall()
     return {"topics": [{"topic": r["topic"], "documents": r["n"]} for r in rows],
             "count": len(rows)}
 
@@ -14273,6 +16052,13 @@ async def list_reference_documents(request: Request):
     already compose — a caller narrows on every filter it names, not just
     one.
 
+    **`applies_to` filters on substring, not equality.** It is a JSON array
+    of path globs on each document, and `?applies_to=src/auth` matches any
+    document whose array carries that text anywhere in one of its entries —
+    the same filter `agent-platform`'s `bin/mcp-kb-server` `kb_search`
+    applies, except a literal `%` or `_` in the value matches itself rather
+    than acting as a `LIKE` wildcard.
+
     **Not product-scoped, matching every other Reference Room route.**
     `reference.py` states the Reference Room is deliberately not scoped the way
     the Chart House and Archives are, so `project` here is a filter the caller
@@ -14297,9 +16083,12 @@ async def list_reference_documents(request: Request):
         return refusals.forbidden("reference.read")
     if (err := _reject_unknown_params(request, {
             "limit", "offset", "kind", "project", "status", "audience",
-            *SELECTOR_FIELDS})):
+            "applies_to", *SELECTOR_FIELDS})):
         return err
     limit, offset, err = _page(request)
+    if err:
+        return err
+    black_box, err = await _reader_black_box_names(ident)
     if err:
         return err
     where, params = [], []
@@ -14321,15 +16110,32 @@ async def list_reference_documents(request: Request):
     if (audience := request.query_params.get("audience")):
         where.append(_audience_clause())
         params.append(audience)
-    # THE BOUND PROFILE IS A CEILING, ANDED IN LAST (issue_01M35QG0VANA5P1XE3PH6A7PS4):
-    # a caller's own filters only narrow within it. `None` (no binding) adds
-    # nothing to the query, matching every credential that exists today.
-    scope = _bound_scope_clause(ident, alias="d")
+    if (applies_to := request.query_params.get("applies_to")):
+        where.append(_applies_to_clause("d"))
+        params.append(_applies_to_like(applies_to))
+    # THE BOUND PROFILE AND THE CREW'S READ SCOPE ARE A CEILING, ANDED IN
+    # LAST (issue_01M35QG0VANA5P1XE3PH6A7PS4; platform/decisions/0107): a
+    # caller's own filters only narrow within it. `None` (neither binding)
+    # adds nothing to the query, matching every crew-less, profile-less
+    # credential.
+    scope = _read_scope_clause(ident, alias="d")
     if scope is not None:
         scope_clause, scope_params = scope
         where.append(scope_clause)
         params.extend(scope_params)
+    # A `reader` lists no black-box crew's document (library epic E46) — a
+    # no-op for every other kind, ANDed in last like the bound profile
+    # ceiling above. Resolved per row (contract §2.9's 2026-11 correction):
+    # a bare fragment, since this route appends to `where` rather than
+    # concatenating `_reader_reference_wall`'s leading " AND " the way the
+    # other three Reference Room routes do, but the same registered
+    # function those use — bound on `conn` below, once it is open.
+    if black_box:
+        where.append("NOT is_reader_black_box_project(d.project)")
     with reference.reading() as conn:
+        # Binds `is_reader_black_box_project`, for the fragment `where`
+        # already carries, above — a no-op when `black_box` is empty.
+        _register_reader_reference_wall(conn, black_box)
         # THE COLUMN IS CHECKED BEFORE THE CLAUSE IS BUILT, because naming a
         # column the table lacks is a PARSE error: an index predating
         # agent-platform#517 has no `frontmatter_extra`, and
@@ -14386,16 +16192,17 @@ async def reference_history(request: Request):
     outside its bound scope, so the refusal says only that the value given
     was not among it.
 
-    **FOR A CALLER WITH A BOUND DISPATCH PROFILE, "KNOWN" MEANS "KNOWN
-    WITHIN SCOPE."** The known-project set is read through
-    `_bound_scope_clause` ANDed into the same query every other Reference
-    Room route uses, so a project that is real but entirely outside the
-    bound profile's rules answers the identical 400 an unknown project
+    **FOR A SCOPED CALLER, "KNOWN" MEANS "KNOWN WITHIN SCOPE."** The
+    known-project set is read through `_read_scope_clause`, which combines a
+    bound dispatch profile's rules with the presenting crew's
+    `reference_scope` (CQ·283), ANDed into the same query every other
+    Reference Room route uses. So a project that is real but entirely
+    outside the caller's scope answers the identical 400 an unknown project
     would — never the 200 empty list a plain existence check would give,
-    which would otherwise tell a bound caller that a project it cannot
+    which would otherwise tell a scoped caller that a project it cannot
     read even one document from exists at all (issue_01M57NY6JE6371493282RGNS11
-    round 1). An unbound identity, which is every credential minted before
-    this route existed, keeps the unscoped check.
+    round 1). A crew with no scope knows no project. An identity with
+    neither a bound profile nor a crew keeps the unscoped check.
 
     **`limit` AND `offset` BOUND COMMITS, NOT ROWS.** A commit that touches
     several documents under the project yields one row per document, so
@@ -14404,7 +16211,8 @@ async def reference_history(request: Request):
     done-when's own comparison.
 
     **EACH ROW NAMES ONE DOCUMENT CHANGED IN ONE COMMIT**, newest first:
-    `commit`, `committed_at` (ISO UTC), `status` (`added`, `modified` or
+    `commit`, `committed_at` (ISO UTC, or null for a committer time no
+    datetime can hold), `status` (`added`, `modified` or
     `deleted`), `subject`, and `doc_id`/`title`. The index is read fresh
     per request, through `_scoped_doc_row`, so `doc_id`/`title` are the
     current index row at that path — not a snapshot of what the row held
@@ -14455,15 +16263,21 @@ async def reference_history(request: Request):
     limit, offset, err = _page(request)
     if err:
         return err
+    black_box, err = await _reader_black_box_names(ident)
+    if err:
+        return err
     rows = await run_in_threadpool(_do_reference_history, ident, project,
-                                   limit=limit, offset=offset)
+                                   limit=limit, offset=offset,
+                                   black_box=black_box)
     if rows is None:
         return refusals.refuse(400, "unrecognised project", got=project)
     return {"history": rows, "count": len(rows)}
 
 
 def _do_reference_history(ident: identity.Identity, project: str, *,
-                          limit: int, offset: int) -> list[dict] | None:
+                          limit: int, offset: int,
+                          black_box: frozenset[str] = frozenset()
+                          ) -> list[dict] | None:
     """The blocking body of `reference_history` — the index reads and the
     `git log` subprocess both run here, off the event loop, through the
     route's own `run_in_threadpool` call (reviewer, round 1: the un-pooled
@@ -14471,15 +16285,23 @@ def _do_reference_history(ident: identity.Identity, project: str, *,
     up to `GIT_LOG_TIMEOUT_SECONDS` on every other request this process
     serves).
 
-    Returns `None` when `project` is not known — within `ident`'s bound
-    scope, when it carries one — so the route can answer the refusal
-    itself; an empty list is a known project with no matching commits,
-    and the two are not the same thing.
+    Returns `None` when `project` is not known — within `ident`'s read
+    scope (`_read_scope_clause`: its bound profile and its crew's
+    `reference_scope`), when it carries one, and outside the black-box set, when
+    `black_box` is non-empty (library epic E46) — so the route can answer
+    the refusal itself; an empty list is a known project with no matching
+    commits, and the two are not the same thing.
     """
     with reference.reading() as conn:
-        scope = _bound_scope_clause(ident)
+        # Binds `is_reader_black_box_project`, for the wall `scope_sql`
+        # carries below — a no-op when `black_box` is empty.
+        _register_reader_reference_wall(conn, black_box)
+        scope = _read_scope_clause(ident)
         scope_sql = f" AND {scope[0]}" if scope is not None else ""
         scope_params = list(scope[1]) if scope is not None else []
+        # Resolved per row (contract §2.9's 2026-11 correction), the
+        # `docs.project` counterpart of `_reader_signal_wall`.
+        scope_sql += _reader_reference_wall(black_box)
         known = {r[0] for r in conn.execute(
             "SELECT DISTINCT project FROM docs WHERE project IS NOT NULL"
             f"{scope_sql}", scope_params)}
@@ -14502,7 +16324,8 @@ def _do_reference_history(ident: identity.Identity, project: str, *,
                     doc_fields = {"doc_id": None, "source_ref": path}
                 else:
                     scoped = _scoped_doc_row(
-                        conn, ident, raw["id"], columns="id, title")
+                        conn, ident, raw["id"], columns="id, title",
+                        black_box=black_box)
                     if scoped is None:
                         continue
                     doc_fields = {"doc_id": scoped["id"],
@@ -14515,6 +16338,125 @@ def _do_reference_history(ident: identity.Identity, project: str, *,
                     **doc_fields,
                 })
         return rows
+
+
+# --- GET /reference/sync, POST /reference/sync/repository, POST
+# /reference/sync/index: the Reference Room reaching a Library in its own
+# account (library/specs/reference-room-sync-over-the-listener) -----------
+
+
+async def _stream_body_to_tempfile(request: Request, *, suffix: str) -> Path:
+    """Write the request body to a private temporary file as it streams in,
+    returning its path — the caller removes it once done.
+
+    **A plain write inside the loop, not a thread hop per chunk.** The file
+    is local disk and each chunk already arrived in memory off the ASGI
+    channel; there is nothing to offload until the whole body is in hand,
+    which is why the heavier work both callers do next (`run_in_threadpool`)
+    starts only after this returns.
+
+    **`request.stream()`, not `request.body()`.** The difference is what a
+    body over `store.MAX_REQUEST_BYTES` costs: `RequestBodySizeLimit` raises
+    out of the `receive` channel this iterates, mid-chunk, before the whole
+    body is ever held at once — and before this function has written
+    anything a caller could mistake for a complete file, since the partial
+    temp file this except clause removes is never read by anything.
+    """
+    fd, name = tempfile.mkstemp(suffix=suffix, prefix="reference-sync-")
+    path = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            async for chunk in request.stream():
+                f.write(chunk)
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
+    return path
+
+
+@app.get("/reference/sync")
+async def reference_sync_status(request: Request):
+    """The commit each half of the Reference Room was last sent at, so
+    `agentctl kb sync` can skip a send that would change nothing.
+
+    `index_commit`/`repository_commit` are each `null` until that half's
+    first send has ever landed — there is no third state and no error here
+    for "never synced", matching every other Reference Room route's
+    behaviour before this one existed.
+    """
+    ident, err = _identify(request)
+    if err:
+        return err
+    if not identity.authorized(ident, "reference.sync"):
+        return refusals.forbidden("reference.sync")
+    index_commit, repository_commit = await run_in_threadpool(
+        reference_sync.sync_status)
+    return {"index_commit": index_commit, "repository_commit": repository_commit}
+
+
+@app.post("/reference/sync/repository")
+async def reference_sync_repository(request: Request):
+    """Fetch a `git bundle` body into `reference.KB_REPO`'s
+    `refs/remotes/origin/main` and `.../kb/*` — never any other ref the
+    bundle happens to carry, and never by opening a repository `agents`
+    built (library/specs/reference-room-sync-over-the-listener §2).
+
+    **THE CAPABILITY CHECK RUNS BEFORE A SINGLE BODY BYTE IS READ.** A
+    caller without the grant gets 403 with the request body still sitting
+    unread on the wire, exactly as every other route here refuses before
+    touching what it protects.
+
+    Body: `application/octet-stream`, a `git bundle`. 409 `missing_
+    prerequisite` or `not_fast_forward` names `repository_commit` as it
+    stands after the attempt, unchanged by either refusal; 400 `bad_bundle`
+    covers everything else a body that is not a usable bundle can do,
+    including one built from a shallow clone.
+    """
+    ident, err = _identify(request)
+    if err:
+        return err
+    if not identity.authorized(ident, "reference.sync"):
+        return refusals.forbidden("reference.sync")
+    tmp = await _stream_body_to_tempfile(request, suffix=".bundle")
+    try:
+        result = await run_in_threadpool(reference_sync.fetch_bundle, tmp)
+    finally:
+        tmp.unlink(missing_ok=True)
+    if result.reason is not None:
+        return refusals.refuse(result.status, result.error, reason=result.reason,
+                               repository_commit=result.repository_commit)
+    return {"repository_commit": result.repository_commit}
+
+
+@app.post("/reference/sync/index")
+async def reference_sync_index(request: Request):
+    """Build a fresh knowledge index from an `application/x-ndjson` body and
+    swap it in for `reference.INDEX_DB` — never by opening a file `agents`
+    wrote (library/specs/reference-room-sync-over-the-listener §2).
+
+    The first line is `{"commit": "<sha>"}`; every further line is one
+    document carrying exactly `reference_sync.INDEX_ROW_KEYS`. A 400 names
+    the line and, where the refusal traces to one, the key — a missing or
+    unknown key, a wrong type, a duplicate `id`, or a bad first line — and
+    leaves the served index exactly as it was: nothing is swapped in until
+    every line has validated.
+
+    **THE CAPABILITY CHECK RUNS BEFORE A SINGLE BODY BYTE IS READ**, the
+    same as `POST /reference/sync/repository` above.
+    """
+    ident, err = _identify(request)
+    if err:
+        return err
+    if not identity.authorized(ident, "reference.sync"):
+        return refusals.forbidden("reference.sync")
+    tmp = await _stream_body_to_tempfile(request, suffix=".ndjson")
+    try:
+        result = await run_in_threadpool(reference_sync.build_index, tmp)
+    finally:
+        tmp.unlink(missing_ok=True)
+    if result.error is not None:
+        return refusals.refuse(400, result.error, line=result.line, key=result.key)
+    return {"index_commit": result.index_commit, "docs": result.docs}
 
 
 @app.get("/reference/documents/{doc_id:path}/checkout")
@@ -14581,11 +16523,15 @@ async def get_reference_document(doc_id: str, request: Request):
         return refusals.forbidden("reference.read")
     if (err := _reject_unknown_params(request, set())):
         return err
+    black_box, err = await _reader_black_box_names(ident)
+    if err:
+        return err
     with reference.reading() as conn:
-        row = _scoped_doc_row(conn, ident, doc_id)
+        row = _scoped_doc_row(conn, ident, doc_id, black_box=black_box)
     # 404 rather than 403, matching every other read on this service: a 403 would
     # confirm the document exists to an identity that may not know it does. A
-    # document outside the caller's bound dispatch profile answers the exact
+    # document outside the caller's bound dispatch profile — or, for a
+    # `reader`, in the black-box set (library epic E46) — answers the exact
     # same 404 as one that does not exist (issue_01M35QG0VANA5P1XE3PH6A7PS4).
     if row is None:
         return refusals.not_found()
@@ -14673,11 +16619,6 @@ async def check_reference_admission(request: Request):
               if reference_admission.frontmatter_needs_roster(payload["frontmatter"])
               else None)
     marker, marker_errors = _operator_marker_for(payload["frontmatter"])
-    errors = reference_admission.validate_frontmatter(
-        payload["frontmatter"], catalogue, roster, marker) + marker_errors
-    checked = [reference_admission.CLAUSE_FRONTMATTER]
-    refused = [reference_admission.CLAUSE_FRONTMATTER] if errors else []
-    waived: list[str] = []
 
     # THE CHECKOUT CLAUSE NOW RUNS ON EVERY REQUEST
     # (issue_01M19QW42CFK7TDZCKWK18ECY5). An absent or null `owner` is refused
@@ -14692,126 +16633,57 @@ async def check_reference_admission(request: Request):
     # `_claim_owner` is not called on this route at all.
     raw_owner = payload.get("owner")
     if raw_owner is None:
+        errors = reference_admission.validate_frontmatter(
+            payload["frontmatter"], catalogue, roster, marker) + marker_errors
+        checked = [reference_admission.CLAUSE_FRONTMATTER]
+        refused = [reference_admission.CLAUSE_FRONTMATTER] if errors else []
         checked.append(reference_admission.CLAUSE_CHECKOUT)
         refused.append(reference_admission.CLAUSE_CHECKOUT)
         errors = errors + [
             "no owner was named; the checkout clause requires one"]
-    else:
-        if not isinstance(raw_owner, str) or not raw_owner.strip():
-            return refusals.refuse(400, "owner must be a non-empty string")
-        owner = store.clip(raw_owner.strip(), store.MAX_ACTOR)
-        raw_path = payload.get("path")
-        if raw_path is not None and (not isinstance(raw_path, str)
-                                     or not raw_path.strip()):
-            return refusals.refuse(400, "path must be a non-empty string")
-        path = raw_path.strip() if raw_path is not None else None
-        if path is not None and len(path) > store.MAX_REF:
-            return refusals.refuse(400, f"path is longer than {store.MAX_REF} characters")
-        raw_create = payload.get("create", False)
-        if not isinstance(raw_create, bool):
-            return refusals.refuse(400, "create must be a boolean")
-        fm = payload["frontmatter"]
-        doc_id = fm.get("id") if isinstance(fm, dict) else None
-        # NO 400 FOR AN UNUSABLE id. A frontmatter content problem is answered
-        # `200 {may_land: false}` here, never a request-shape error — the
-        # invariant `test_non_dict_frontmatter_is_a_may_land_false_not_a_400`
-        # exists to hold. An id that cannot be looked up is always a frontmatter
-        # failure now that a non-string id is a validation error, so `errors` is
-        # already non-empty and the answer is already a refusal; the clause is
-        # left unrun and `clauses_checked` says so rather than claiming a check
-        # that could not happen.
-        # THE WHOLE CLAUSE IS GATED ON `reference.read`, not merely the holder's
-        # name. Withholding the name still leaves "no live checkout is held on X"
-        # distinguishable from "checked out to another holder", which tells a
-        # caller that an arbitrary id is real and someone is editing it — the
-        # thing the dedicated status route denies by requiring `reference.read`
-        # AND 404ing an unindexed id. This route cannot copy the 404, because a
-        # write may legitimately create a document that is not indexed yet, so
-        # it copies the capability check instead. Today every role holding
-        # `reference.admit` also holds `reference.read`, which makes this
-        # unreachable and is the role table's doing rather than this code's.
-        if not identity.authorized(ident, "reference.read"):
-            return refusals.forbidden("reference.read")
-        if isinstance(doc_id, str) and doc_id.strip():
-            doc_id = store.clip(doc_id.strip(), store.MAX_DOC_ID)
-            # THE CLAUSE IS BOUND TO THE FILE BEING WRITTEN WHEN THE CALLER
-            # NAMES IT (security-reviewer, PR #306 round 1). The frontmatter
-            # `id` is the caller's to set and nothing ties it to the path a
-            # write lands on, so a clause keyed on the id alone lets a write
-            # labelled with a fresh id, or with an id the caller holds,
-            # overwrite a different document. With `path` (the repo-relative
-            # `projects/...md` the write commits, the index's `source_ref`),
-            # a path the index holds binds the clause to that document's id,
-            # and a frontmatter id that differs is refused.
-            #
-            # A CREATE HAS NOTHING TO CHECK OUT, so the clause is waived for
-            # one: `POST .../checkout` 404s an id the index does not hold,
-            # which left every new document refused here once the Bosun's
-            # `kb apply` began asking this route (agent-platform #966; the
-            # steward's kb_create of platform/decisions/0098 on 2026-10-22).
-            # The waiver needs `create: true`, a named `path` the index does
-            # not hold, a frontmatter id it does not hold either (both read
-            # UNSCOPED), no live checkout on the id, and an unbound identity,
-            # since "waived" versus "no live checkout" would otherwise tell a
-            # bound caller whether a document outside its scope exists. A
-            # request naming no `path`, or an index that cannot be read,
-            # waives nothing.
-            #
-            # `create` IS THE COMMITTER'S FACT, AND THE INDEX'S ABSENCE IS NOT
-            # ENOUGH (reviewer, PR #306 round 2). The index can lag a document
-            # that just merged, so "absent from the index" alone would waive
-            # the clause for an UPDATE to a document seconds old. `kb apply`
-            # reads the target from its worktree at origin/main and sends
-            # `create` only when no file is there; its push is
-            # fast-forward-only, so that fact cannot go stale before the
-            # commit lands.
-            #
-            # A NAMED PATH IS ALWAYS BOUND, FOR A BOUND IDENTITY TOO
-            # (security-reviewer, PR #306 round 2). Skipping the lookup for a
-            # bound identity reopened round 1's defect for it: hold a checkout
-            # on one id, write another document's file. A bound identity is
-            # admitted only when the index holds the path under the id it
-            # names, and every other case gets one refusal text, so the answer
-            # never says whether a path outside its scope is indexed. The
-            # lookup stays unscoped: a scoped one would read an out-of-scope
-            # document as absent and let it be overwritten. An index that
-            # cannot be read binds nothing, so a named path is refused rather
-            # than checked on the frontmatter id alone.
-            target_id, waive, bind_error = doc_id, False, None
-            if path is not None:
-                found = _index_rows_for(doc_id, path)
-                if found is None:
-                    bind_error = (f"the knowledge index could not be read to bind "
-                                  f"{path} to its document; retry")
-                else:
-                    id_at_path, id_indexed = found
-                    if ident.profile is not None:
-                        if id_at_path != doc_id:
-                            bind_error = f"{path} is not indexed as {doc_id}"
-                    elif id_at_path is not None:
-                        target_id = id_at_path
-                    elif not id_indexed and raw_create:
-                        waive = True
-            held_by = _live_checkout_holder(target_id)
-            if waive and held_by is None:
-                waived.append(reference_admission.CLAUSE_CHECKOUT)
-            else:
-                checked.append(reference_admission.CLAUSE_CHECKOUT)
-                if bind_error is not None:
-                    clause_errors = [bind_error]
-                elif target_id != doc_id:
-                    clause_errors = [
-                        f"{path} is the indexed document {target_id}, but the "
-                        f"frontmatter names {doc_id}"]
-                else:
-                    clause_errors = reference_admission.check_checkout(
-                        doc_id, held_by=held_by, owner=owner)
-                if clause_errors:
-                    refused.append(reference_admission.CLAUSE_CHECKOUT)
-                    errors = errors + clause_errors
-    return {"may_land": not errors, "errors": errors,
-            "clauses_checked": checked, "clauses_refused": refused,
-            "clauses_waived": waived}
+        return {"may_land": not errors, "errors": errors,
+                "clauses_checked": checked, "clauses_refused": refused,
+                "clauses_waived": []}
+
+    if not isinstance(raw_owner, str) or not raw_owner.strip():
+        return refusals.refuse(400, "owner must be a non-empty string")
+    owner = store.clip(raw_owner.strip(), store.MAX_ACTOR)
+    raw_path = payload.get("path")
+    if raw_path is not None and (not isinstance(raw_path, str)
+                                 or not raw_path.strip()):
+        return refusals.refuse(400, "path must be a non-empty string")
+    path = raw_path.strip() if raw_path is not None else None
+    if path is not None and len(path) > store.MAX_REF:
+        return refusals.refuse(400, f"path is longer than {store.MAX_REF} characters")
+    raw_create = payload.get("create", False)
+    if not isinstance(raw_create, bool):
+        return refusals.refuse(400, "create must be a boolean")
+    # THE WHOLE CLAUSE IS GATED ON `reference.read`, not merely the holder's
+    # name. Withholding the name still leaves "no live checkout is held on X"
+    # distinguishable from "checked out to another holder", which tells a
+    # caller that an arbitrary id is real and someone is editing it — the
+    # thing the dedicated status route denies by requiring `reference.read`
+    # AND 404ing an unindexed id. This route cannot copy the 404, because a
+    # write may legitimately create a document that is not indexed yet, so
+    # it copies the capability check instead. Today every role holding
+    # `reference.admit` also holds `reference.read`, which makes this
+    # unreachable and is the role table's doing rather than this code's.
+    if not identity.authorized(ident, "reference.read"):
+        return refusals.forbidden("reference.read")
+    # `reference_admission.evaluate` is this same logic, factored out so the
+    # person-save route (§2.2) can call it in-process too — see its own
+    # docstring. NO 400 FOR AN UNUSABLE id: a frontmatter content problem is
+    # answered `200 {may_land: false}` here, never a request-shape error —
+    # the invariant `test_non_dict_frontmatter_is_a_may_land_false_not_a_400`
+    # exists to hold, and `evaluate` preserves it by leaving the checkout
+    # clause unrun (`clauses_checked` omits it) whenever the frontmatter's
+    # `id` is not a usable string.
+    return reference_admission.evaluate(
+        payload["frontmatter"], owner=owner, path=path, create=raw_create,
+        catalogue=catalogue, roster=roster, operator_marker=marker,
+        profile_bound=ident.profile is not None, max_doc_id=store.MAX_DOC_ID,
+        index_lookup=_index_rows_for, live_checkout_holder=_live_checkout_holder,
+        marker_errors=marker_errors)
 
 
 def _index_rows_for(doc_id: str, path: str) -> tuple[str | None, bool] | None:
@@ -15213,6 +17085,332 @@ def _do_heartbeat_document(doc_id: str, holder: str):
         conn.close()
 
 
+# --- the Library verifies, commits and pushes a person save (platform/
+# contracts/library-protocol §2.2; platform/decisions/0104) -----------------
+#
+# **`person_save.py` holds the verification, the git mechanics and the
+# account-boundary question.** This route is the seven checks the contract
+# orders, each one a call into that module or into `reference_admission.
+# evaluate` (the same answer `POST /reference/admission` gives, reused
+# in-process — that function's own docstring says why).
+
+_PERSON_SAVE_KEYS = frozenset(
+    {"path", "base_sha", "content_b64", "message", "proof", "owner"})
+_BASE_SHA_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+
+
+@app.post("/reference/person-saves")
+async def person_save_route(request: Request):
+    """Verify a Deck signature or an Orient signed statement, commit the
+    save in the Library's own bare repository, and push it — the one
+    route that writes a knowledge document for a credential that is not
+    `kb apply`'s ordinary admission path (contract §2.2's "The Library
+    verifies, commits and pushes a person save").
+
+    **The credential, not the proof, gates reaching this route at all.**
+    `reference.person_save` is granted to no role; only the one token-file
+    credential `mint_credential.py` mints for `kb apply` holds it
+    (`identity.py`'s own comment beside `GRANT_ONLY_CAPS`). Holding it lets
+    a caller SUBMIT a save; only a proof that verifies makes it land.
+
+    **Every refusal below writes nothing.** The seven checks run in the
+    order the contract states them, and the first to fail answers; none of
+    the checks after it runs, and no partial commit or push is attempted
+    before the first failure that reaches that stage.
+    """
+    ident, err = _identify(request)
+    if err:
+        return err
+    if not identity.authorized(ident, "reference.person_save"):
+        return refusals.forbidden("reference.person_save")
+
+    try:
+        payload = await request.json()
+    except (ValueError, TypeError):
+        return refusals.refuse(400, "body must be a JSON object")
+    if not isinstance(payload, dict):
+        return refusals.refuse(400, "body must be a JSON object")
+    if set(payload) != _PERSON_SAVE_KEYS:
+        return refusals.refuse(
+            400, f"body must carry exactly {sorted(_PERSON_SAVE_KEYS)}")
+    for key in _PERSON_SAVE_KEYS:
+        if not isinstance(payload[key], str) or not payload[key]:
+            return refusals.refuse(400, f"{key!r} must be a non-empty string")
+
+    base_sha = payload["base_sha"]
+    if not _BASE_SHA_RE.match(base_sha):
+        return refusals.refuse(
+            400, "base_sha must be 64 lowercase hex characters")
+    try:
+        content = base64.b64decode(payload["content_b64"], validate=True)
+    except (ValueError, binascii.Error):
+        return refusals.refuse(400, "content_b64 must be valid standard base64")
+
+    path, owner, message = payload["path"], payload["owner"], payload["message"]
+    # Normalised the same way `_claim_owner` and `POST /reference/admission`
+    # normalise an owner, so a checkout taken through either route is found
+    # by the same holder label here (contract §4.1).
+    owner = store.clip(owner.strip(), store.MAX_ACTOR)
+    if person_save.has_control_character(path):
+        return refusals.refuse(400, "path must carry no control characters")
+    if person_save.has_control_character(owner):
+        return refusals.refuse(400, "owner must carry no control characters")
+    if person_save.has_forbidden_trailer(message):
+        return refusals.refuse(
+            400, "message must not carry a KB-Write: or KB-Person: line")
+
+    try:
+        status, body = await run_in_threadpool(
+            _do_person_save, path=path, base_sha=base_sha, content=content,
+            message=message, proof_text=payload["proof"], owner=owner)
+    except store.WritesDisabled as e:
+        return refusals.refuse(503, "the Library is not the write path yet",
+                               hint=str(e))
+    return JSONResponse(status_code=status, content=body)
+
+
+def _do_person_save(*, path: str, base_sha: str, content: bytes, message: str,
+                    proof_text: str, owner: str) -> tuple[int, dict]:
+    """Checks 3 through 7, the commit and the push — everything
+    `person_save_route` does off the event loop, in one function so the
+    checkout it takes (check 5) is reliably released on every exit.
+
+    **Every git call here runs against `person_save.KB_BARE_REPO`, the
+    Library's own bare repository — never `reference.KB_REPO`, the shared
+    checkout the knowledge index serves to every agent** (platform/
+    contracts/library-protocol §2.2; platform/decisions/0104). `KB_BARE_REPO`
+    is checked before this function's first git call, since the route
+    must never create or clone it itself."""
+    try:
+        person_save.check_kb_bare_repo()
+    except person_save.KnowledgeRepoUnavailable as exc:
+        print(f"library: person-save knowledge repository unavailable: "
+              f"{exc.detail}", file=sys.stderr)
+        return 503, {"error": "unavailable", "hint": exc.detail}
+
+    root = person_save.KB_BARE_REPO
+    # `fetch_main` mints its own installation token from the App
+    # credentials, so a missing or malformed one is checked here, before
+    # the fetch, and reported on its own terms rather than folded into a
+    # generic fetch failure.
+    try:
+        person_save.check_app_credentials()
+    except person_save.CommitCredentialsUnavailable as exc:
+        print(f"library: person-save commit credentials unavailable: "
+              f"{exc.detail}", file=sys.stderr)
+        return 503, {"error": "unavailable", "hint": exc.detail}
+
+    # §2.2 check 6 judges `base_sha` against "the head of main ... after a
+    # fetch", and checks 3 and 7 read the identical head — so the fetch
+    # runs here, before any of the three, and before check 5's checkout is
+    # taken. Nothing is written on a refusal below.
+    if not person_save.fetch_main(root):
+        print("library: person-save fetch of main failed", file=sys.stderr)
+        return 503, {"error": "unavailable",
+                     "hint": "the knowledge repository could not be fetched"}
+    head = person_save.show_ref_sha(root, person_save.ORIGIN_MAIN_REF)
+    if head is None:
+        return 503, {"error": "unavailable",
+                     "hint": "the knowledge repository has no main yet"}
+
+    # Check 3: the canonical path.
+    why = person_save.canonical_path_refusal(root, head, path)
+    if why is not None:
+        return 404, {"error": "non-canonical", "hint": why}
+
+    current_sha, exists = person_save.current_content_sha(root, head, path)
+    if not exists and base_sha != person_save.EMPTY_SHA256:
+        return 404, {"error": "not-found",
+                     "hint": f"{path} does not exist at the head of main"}
+
+    # Check 4: the proof.
+    content_sha256 = hashlib.sha256(content).hexdigest()
+    try:
+        email = person_save.verify_proof(
+            proof_text, document=path, base_sha=base_sha,
+            content_sha256=content_sha256)
+    except person_save.ProofRefused as exc:
+        print(f"library: person-save proof refused ({exc.reason}) for "
+              f"{path}: {exc.detail}", file=sys.stderr)
+        return 403, {"error": "proof-refused", "reason": exc.reason}
+
+    # Check 5: the Library's own checkout, taken for this one write and
+    # released on every outcome — unless `owner` already held it, in
+    # which case it is left exactly as it was found (§2.2: "A live
+    # checkout another holder has is 409 held", which is silent about a
+    # checkout the SAME holder already has, because that is not a
+    # conflict to take away).
+    doc_id = _index_id_at_path(path)
+    conn = store.connect_rw()
+    took_checkout = False
+    try:
+        if doc_id is not None:
+            held = reference_checkout.live_checkout_on(conn, doc_id)
+            if held is not None and not lease.is_dead(held):
+                if held["holder"] != owner:
+                    conn.rollback()
+                    return 409, {
+                        "error": "held",
+                        "checkout": reference_checkout.checkout_dict(held)}
+            else:
+                reference_checkout.take(conn, doc_id, holder=owner, actor=owner)
+                took_checkout = True
+            conn.commit()
+        try:
+            return _verify_base_admission_and_commit(
+                root=root, head=head, path=path, content=content,
+                base_sha=base_sha, message=message, owner=owner, email=email)
+        finally:
+            if took_checkout:
+                release_conn = store.connect_rw()
+                try:
+                    reference_checkout.release(
+                        release_conn, doc_id, holder=owner, actor=owner)
+                    release_conn.commit()
+                finally:
+                    release_conn.close()
+    finally:
+        conn.close()
+
+
+def _index_id_at_path(path: str) -> str | None:
+    """The index's own id for `path`, or `None` when the index does not
+    hold it (including an unreadable index — a create and a lagging index
+    both leave this route with no indexed document to check out, and
+    admission's own `path`/`create` clause is where that distinction is
+    judged, not here)."""
+    try:
+        with reference.reading() as conn:
+            row = conn.execute(
+                "SELECT id FROM docs WHERE source_ref = ?", (path,)).fetchone()
+    except (reference.ReferenceIndexUnavailable, sqlite3.Error):
+        return None
+    return row["id"] if row is not None else None
+
+
+def _verify_base_admission_and_commit(
+        *, root: Path, head: str, path: str, content: bytes, base_sha: str,
+        message: str, owner: str, email: str) -> tuple[int, dict]:
+    """Checks 6 and 7, the commit and the push — retried together against
+    a refreshed head, up to three attempts, exactly when the push is
+    refused because `main` moved (§2.2's own ordering: "the Library
+    fetches and repeats checks 6 and 7 and the commit against the new
+    head, up to three attempts")."""
+    for attempt in range(1, 4):
+        # Check 6: the base.
+        current_sha, exists = person_save.current_content_sha(root, head, path)
+        if base_sha != current_sha:
+            return 409, {"error": "stale-base", "content_sha": current_sha}
+
+        # Check 7: admission, on the frontmatter parsed from the decoded
+        # bytes — never a caller-supplied copy of it.
+        try:
+            text = content.decode("utf-8")
+        except UnicodeDecodeError:
+            return 422, {"error": "policy",
+                        "errors": ["content_b64 does not decode as UTF-8"]}
+        try:
+            frontmatter = person_save.parse_frontmatter(text)
+        except person_save.FrontmatterUnreadable as exc:
+            return 422, {"error": "policy", "errors": [str(exc)]}
+        if not isinstance(frontmatter, dict):
+            return 422, {"error": "policy",
+                        "errors": ["frontmatter does not parse to a mapping"]}
+
+        create = not exists
+        catalogue = reference_admission.catalogue_for_frontmatter(frontmatter)
+        roster = (_roster_names()
+                 if reference_admission.frontmatter_needs_roster(frontmatter)
+                 else None)
+        marker, marker_errors = _operator_marker_for(frontmatter)
+        admission = reference_admission.evaluate(
+            frontmatter, owner=owner, path=path, create=create,
+            catalogue=catalogue, roster=roster, operator_marker=marker,
+            profile_bound=False, max_doc_id=store.MAX_DOC_ID,
+            index_lookup=_index_rows_for, live_checkout_holder=_live_checkout_holder,
+            marker_errors=marker_errors)
+        if not admission["may_land"]:
+            return 422, {"error": "policy", **admission}
+
+        # The account boundary — read once, after admission and before the
+        # commit is built, signed or pushed; a refusal here leaves check
+        # 5's checkout exactly as `_do_person_save`'s own `finally` found
+        # it, and builds nothing.
+        try:
+            boundary = person_save.library_runs_in_its_own_account()
+        except person_save.AccountBoundaryUnavailable as exc:
+            print(f"library: person-save account boundary unavailable: "
+                  f"{exc.detail}", file=sys.stderr)
+            return 503, {"error": "unavailable", "hint": exc.detail}
+
+        # The signing key and push credential, checked here rather than
+        # left to `build_commit`/`push` degrading to an unsigned commit or
+        # the account's ambient SSH configuration — nothing is signed,
+        # committed or pushed on this refusal.
+        try:
+            person_save.check_commit_credentials()
+        except person_save.CommitCredentialsUnavailable as exc:
+            print(f"library: person-save commit credentials unavailable: "
+                  f"{exc.detail}", file=sys.stderr)
+            return 503, {"error": "unavailable", "hint": exc.detail}
+
+        verb = "create" if create else "update"
+        full_message = person_save.commit_message(
+            message, verb=verb, path=path, owner=owner, email=email,
+            boundary=boundary)
+        try:
+            commit_sha = person_save.build_commit(
+                root, parent=head, path=path, content=content,
+                message=full_message)
+        except RuntimeError as exc:
+            print(f"library: person-save commit build failed: {exc}",
+                  file=sys.stderr)
+            return 503, {"error": "unavailable",
+                        "hint": "the commit could not be built"}
+
+        ok, push_stderr = person_save.push(root, commit_sha)
+        if ok:
+            new_content_sha = hashlib.sha256(content).hexdigest()
+            return 200, {"commit_sha": commit_sha, "content_sha": new_content_sha}
+
+        if not person_save.is_non_fast_forward_rejection(push_stderr):
+            print(f"library: person-save push failed: {push_stderr.strip()}",
+                  file=sys.stderr)
+            return 503, {"error": "unavailable",
+                        "hint": "the push could not be completed"}
+        if attempt >= 3 or not person_save.fetch_main(root):
+            return 503, {"error": "unavailable",
+                        "hint": "the push was refused three times"}
+        new_head = person_save.show_ref_sha(root, person_save.ORIGIN_MAIN_REF)
+        if new_head is None:
+            return 503, {"error": "unavailable",
+                        "hint": "the refreshed head could not be read"}
+        head = new_head
+    return 503, {"error": "unavailable", "hint": "the push was refused three times"}
+
+
+@app.get("/reference/person-saves/signer")
+async def person_save_signer(request: Request):
+    """The commit-signing key's own public half, as one allowed-signers
+    line — `convivy-library namespaces="git" ssh-ed25519 <base64 key>`
+    (contract §2.2). `kb_audit` verifies a `KB-Person:` commit against
+    what this route serves, rather than a copy an agent could replace.
+    """
+    ident, err = _identify(request)
+    if err:
+        return err
+    if not identity.authorized(ident, "reference.read"):
+        return refusals.forbidden("reference.read")
+    if (err := _reject_unknown_params(request, set())):
+        return err
+    line = person_save.allowed_signers_line()
+    if line is None:
+        return refusals.refuse(
+            503, "the commit-signing key is unavailable",
+            hint="the Library's commit-signing public key could not be read")
+    return {"allowed_signers": line}
+
+
 # --- the crew read surface: roster and profiles (issue_01M19QPV0J72EK1NDB0H8KT5EM) --
 #
 # **NONE OF THE THREE ROUTES BELOW PAGINATE, and that is a deliberate
@@ -15484,6 +17682,21 @@ async def get_registry(request: Request):
     this vault yet (CQ·241's own deploy note) — every caller that resolves
     a project through the registry must refuse rather than silently treat
     every slug as unknown.
+
+    **Every crew entry carries `entity`, `null` when unassigned** (§6.8's
+    entity paragraph, CQ·261). The migration backfills it into every row
+    that lacked it, but a crew loaded from a file that never named one, or
+    registered before this change deployed, can still reach this route
+    without the key stored — `setdefault` here is what keeps the contract
+    "every crew entry" true regardless of how the row got here, rather than
+    depending on every writer to have set it.
+
+    **At negotiated minor 1.2 and above, every crew entry also carries
+    `reference_scope`** (platform/decisions/0107, library's read-scope slice
+    1), joined from `crew_reference_scopes` and `null` for a crew with no
+    scope recorded. **Below minor 2 the response is byte-for-byte today's
+    shape** — no `reference_scope` key at all — so a caller that predates
+    this change sees no change at all.
     """
     ident, err = _identify(request)
     if err:
@@ -15502,6 +17715,14 @@ async def get_registry(request: Request):
             503, "the project registry is empty",
             hint="load_project_registry.py has not been run against this "
                  "vault yet")
+    minor = request.state.protocol_minor
+    scopes = (await run_in_threadpool(store.crew_reference_scopes_by_slug)
+             if minor >= 2 else None)
+    for slug, entry in document.items():
+        if not slug.startswith("_") and isinstance(entry, dict):
+            entry.setdefault("entity", None)
+            if scopes is not None:
+                entry["reference_scope"] = scopes.get(slug)
     return document
 
 
@@ -15557,6 +17778,8 @@ async def register_crew_route(request: Request):
             503, str(e),
             hint="load_project_registry.py has not been run against this "
                  "vault yet")
+    except project_registry.InstallEntitiesUnavailable as e:
+        return refusals.refuse(503, str(e))
     except store.WritesDisabled as e:
         return refusals.refuse(503, "the Library is not the write path yet",
                                hint=str(e))
@@ -15616,12 +17839,206 @@ async def patch_crew_route(slug: str, request: Request):
             503, str(e),
             hint="load_project_registry.py has not been run against this "
                  "vault yet")
+    except project_registry.InstallEntitiesUnavailable as e:
+        return refusals.refuse(503, str(e))
     except store.WritesDisabled as e:
         return refusals.refuse(503, "the Library is not the write path yet",
                                hint=str(e))
     if row["changed"]:
         projects.reload()
     return row
+
+
+def _validate_reference_scope_body(payload) -> tuple[dict | None, JSONResponse | None]:
+    """The PUT body for `/registry/crews/{slug}/reference_scope`, as
+    `(scope, None)` or `(None, refusal)`. `scope` is canonicalised: a
+    `projects` list is stored sorted, its distinctness already checked
+    here, so `store.set_crew_reference_scope`'s equality comparison can
+    stay a plain `==` against what is already stored in that same form.
+
+    Refused: the body is not a JSON object; it does not have exactly one
+    of `projects` or `all`; `all` is anything other than the literal
+    `true`; `projects` is empty, holds a non-string, or holds a duplicate.
+    """
+    if not isinstance(payload, dict):
+        return None, refusals.refuse(400, "body must be a JSON object")
+    keys = set(payload)
+    if keys == {"all"}:
+        if payload["all"] is not True:
+            return None, refusals.refuse(
+                400, "all: must be exactly `true`", got=payload["all"])
+        return {"all": True}, None
+    if keys == {"projects"}:
+        raw = payload["projects"]
+        if not isinstance(raw, list) or not raw:
+            return None, refusals.refuse(
+                400, "projects: must be a non-empty list of strings")
+        if not all(isinstance(p, str) for p in raw):
+            return None, refusals.refuse(
+                400, "projects: every entry must be a string")
+        if len(set(raw)) != len(raw):
+            return None, refusals.refuse(
+                400, "projects: entries must be distinct")
+        return {"projects": sorted(set(raw))}, None
+    return None, refusals.refuse(
+        400, "body must have exactly one key, 'projects' or 'all'")
+
+
+def _known_kb_projects() -> set[str]:
+    """Every value `docs.project` holds, unscoped — the same source `GET
+    /reference/history` validates a project against (`app.py`'s own
+    `_do_reference_history`), without that route's bound-profile narrowing:
+    the scope operator credential is never profile-bound, so there is no
+    bound scope to narrow against here."""
+    with reference.reading() as conn:
+        return {r[0] for r in conn.execute(
+            "SELECT DISTINCT project FROM docs WHERE project IS NOT NULL")}
+
+
+async def _reference_scope_registry_lookup(slug: str) -> tuple[dict | None, JSONResponse | None]:
+    """`(document, None)` or `(None, refusal)` for the two checks both
+    `/registry/crews/{slug}/reference_scope` routes share: 503 when the
+    registry holds no rows at all, 404 when `slug` is not one of them —
+    the same order `patch_crew` reads the two in, on the same read."""
+    conn = store.connect()
+    try:
+        document = project_registry.registry_document(conn)
+    finally:
+        conn.close()
+    if document is None:
+        return None, refusals.refuse(
+            503, "the project registry is empty",
+            hint="load_project_registry.py has not been run against this "
+                 "vault yet")
+    entry = document.get(slug)
+    if slug.startswith("_") or not isinstance(entry, dict):
+        return None, refusals.refuse(
+            404, f"no crew named {slug!r} in the registry")
+    return document, None
+
+
+def _reference_scope_minor_gate(request: Request) -> JSONResponse | None:
+    """400 when this request negotiated below minor 2 — both routes under
+    `/registry/crews/{slug}/reference_scope` are new at Library-Protocol
+    1.2, so a caller pinned to an earlier minor gets the same refusal shape
+    `_reject_unknown_params`'s `minor_locked` gives a parameter this minor
+    does not yet allow, rather than reaching a route that did not exist at
+    the version it asked for."""
+    if request.state.protocol_minor < 2:
+        return refusals.refuse(
+            400, "this route is served at Library-Protocol: 1.2",
+            hint="served at Library-Protocol: 1.2")
+    return None
+
+
+@app.put("/registry/crews/{slug}/reference_scope")
+async def put_crew_reference_scope(slug: str, request: Request):
+    """Set one crew's read scope on `/reference/*` (platform/decisions/
+    0107, library's read-scope slice 1, CQ·282). Body is a JSON object with
+    exactly one key: `{"projects": [...]}` (a non-empty list of distinct
+    strings) or `{"all": true}`.
+
+    **Gated on `registry.scope`**, held only by a `scope_operator`
+    credential — `identity.py`'s comment on that role set says why no other
+    kind may hold it. `registry.write` and `registry.read` play no part:
+    this is a different act on a different table from the one either of
+    those capabilities governs.
+
+    **Served at Library-Protocol 1.2.** A request negotiated below minor 2
+    is refused 400, after the identity and `registry.scope` checks and
+    before the query, the body or the slug is read. The capability check
+    runs first so that a caller without it learns nothing about the route
+    beyond its 403.
+
+    **404 names the slug, matching `PATCH /registry/crews/{slug}`'s own
+    shape**, when `slug` is not a registry row — checked on the same read
+    that answers the 503 below, so an empty registry answers 503 rather
+    than 404 for every slug.
+
+    **422 validates `projects` against the knowledge index's own
+    `docs.project` values, never against registry slugs or this table's
+    own prior contents.** `platform`, `engineering-practice`, `knowledge`,
+    `commercial` and `company` are knowledge-base projects named in
+    decision 0107's defaults, and none of them is a row in the project
+    registry — validating against the registry would refuse every one of
+    them. Only present when the body names `projects`; `{"all": true}`
+    names no project to validate.
+
+    **A PUT of the value already stored writes nothing** —
+    `store.set_crew_reference_scope`'s own no-op path — and still answers
+    200 with `changed: false` and the stored `set_by`/`set_at`.
+    """
+    ident, err = _identify(request)
+    if err:
+        return err
+    if not identity.authorized(ident, "registry.scope"):
+        return refusals.forbidden("registry.scope")
+    if (err := _reference_scope_minor_gate(request)):
+        return err
+    if (err := _reject_unknown_params(request, set())):
+        return err
+    try:
+        payload = await request.json()
+    except (ValueError, TypeError):
+        payload = None
+    scope, err = _validate_reference_scope_body(payload)
+    if err:
+        return err
+    document, err = await _reference_scope_registry_lookup(slug)
+    if err:
+        return err
+    if "projects" in scope:
+        known = await run_in_threadpool(_known_kb_projects)
+        unknown = sorted(set(scope["projects"]) - known)
+        if unknown:
+            return refusals.refuse(
+                422, "unknown knowledge-base project", unknown=unknown,
+                hint="a scope names projects the knowledge index holds")
+    try:
+        result = await run_in_threadpool(
+            store.set_crew_reference_scope, actor=ident.actor, slug=slug,
+            scope=scope)
+    except store.WritesDisabled as e:
+        return refusals.refuse(503, "the Library is not the write path yet",
+                               hint=str(e))
+    return {"slug": slug, **result}
+
+
+@app.delete("/registry/crews/{slug}/reference_scope")
+async def delete_crew_reference_scope(slug: str, request: Request):
+    """Clear one crew's read scope on `/reference/*` (platform/decisions/
+    0107, library's read-scope slice 1, CQ·282). No body.
+
+    **Gated on `registry.scope`**, the same capability `PUT` of this path
+    takes, and the same 400/404/503 shape in the same order: the identity
+    and capability checks, then the minor gate, then the registry's own
+    503/404 on the same read `PUT` makes.
+
+    **Clearing nothing stored writes nothing** —
+    `store.clear_crew_reference_scope`'s own no-op path — and still answers
+    200 with `changed: false`, `reference_scope: null` and `set_by`/
+    `set_at` both `null`, since there was never a value to report either
+    of them from.
+    """
+    ident, err = _identify(request)
+    if err:
+        return err
+    if not identity.authorized(ident, "registry.scope"):
+        return refusals.forbidden("registry.scope")
+    if (err := _reference_scope_minor_gate(request)):
+        return err
+    if (err := _reject_unknown_params(request, set())):
+        return err
+    document, err = await _reference_scope_registry_lookup(slug)
+    if err:
+        return err
+    try:
+        result = await run_in_threadpool(
+            store.clear_crew_reference_scope, actor=ident.actor, slug=slug)
+    except store.WritesDisabled as e:
+        return refusals.refuse(503, "the Library is not the write path yet",
+                               hint=str(e))
+    return {"slug": slug, **result}
 
 
 @app.get("/ci/tracked")
@@ -15658,6 +18075,291 @@ async def get_ci_tracked(request: Request):
         return refusals.refuse(503, reason)
     rows = await run_in_threadpool(ci_tracked.tracked)
     return {"tracked": rows, "count": len(rows)}
+
+
+# --- Deck themes: each project's colour, and the palette behind it
+# (CQ·272, platform/contracts/library-protocol §6.10) ----------------------
+#
+# Deck computes a crew's theme and the colours each theme name stands for;
+# the Library stores what Deck sends and serves it to Orient. The catalog
+# is exactly these ten names, lower case, the session-agent contract's crew
+# rows carry.
+_DECK_THEME_NAMES = ("ember", "amber", "gold", "sage", "teal", "cyan",
+                     "azure", "indigo", "violet", "rose")
+_DECK_THEME_CATALOG = frozenset(_DECK_THEME_NAMES)
+_DECK_THEME_SOURCES = ("crews-d", "hash")
+_DECK_MODE_KEYS = frozenset({"light", "dark"})
+_DECK_COLOR_KEYS = frozenset({"accent", "on_accent", "wash", "on_wash"})
+_DECK_COLOR_RE = re.compile(r"^#[0-9a-f]{6}$")
+_DECK_MAX_CATALOG_LABEL = 64
+
+
+def _validate_deck_palette_body(payload):
+    """`(catalog, themes, None)` from a `PUT /themes/palette` body, or
+    `(None, None, refusal)` — §6.10's exact shape: `catalog`, a non-empty
+    string of at most 64 characters, and `themes`, an object with exactly
+    the ten catalog names as keys, each a `{light, dark}` pair of
+    `{accent, on_accent, wash, on_wash}` colours written `#rrggbb` in
+    lower-case hex. Nothing else is accepted at any level."""
+    if not isinstance(payload, dict) or set(payload) != {"catalog", "themes"}:
+        return None, None, refusals.refuse(
+            400, 'body must be a JSON object with exactly "catalog" and '
+                 '"themes"')
+    catalog = payload["catalog"]
+    if (not isinstance(catalog, str) or not catalog
+            or len(catalog) > _DECK_MAX_CATALOG_LABEL):
+        return None, None, refusals.refuse(
+            400, f"catalog must be a non-empty string of at most "
+                 f"{_DECK_MAX_CATALOG_LABEL} characters")
+    themes = payload["themes"]
+    if not isinstance(themes, dict) or set(themes) != _DECK_THEME_CATALOG:
+        return None, None, refusals.refuse(
+            400, "themes must name exactly the ten catalog theme names",
+            catalog_names=sorted(_DECK_THEME_CATALOG))
+    for name, modes in themes.items():
+        if not isinstance(modes, dict) or set(modes) != _DECK_MODE_KEYS:
+            return None, None, refusals.refuse(
+                400, f"themes[{name!r}] must be an object with exactly "
+                     f"'light' and 'dark'")
+        for mode, colors in modes.items():
+            if not isinstance(colors, dict) or set(colors) != _DECK_COLOR_KEYS:
+                return None, None, refusals.refuse(
+                    400, f"themes[{name!r}][{mode!r}] must be an object "
+                         f"with exactly {sorted(_DECK_COLOR_KEYS)}")
+            for key, value in colors.items():
+                if not isinstance(value, str) or not _DECK_COLOR_RE.match(value):
+                    return None, None, refusals.refuse(
+                        400, f"themes[{name!r}][{mode!r}][{key!r}] must be "
+                             f"a colour written '#rrggbb' in lower-case hex")
+    return catalog, themes, None
+
+
+def _validate_deck_project_theme_body(payload):
+    """`(theme, source, None)` from a `PUT /projects/{slug}/theme` body, or
+    `(None, None, refusal)` — exactly `theme`, one of the ten catalog
+    names, and `source`, `'crews-d'` or `'hash'`."""
+    if not isinstance(payload, dict) or set(payload) != {"theme", "source"}:
+        return None, None, refusals.refuse(
+            400, 'body must be a JSON object with exactly "theme" and '
+                 '"source"')
+    theme = payload["theme"]
+    if not isinstance(theme, str) or theme not in _DECK_THEME_CATALOG:
+        return None, None, refusals.refuse(
+            400, "theme must be one of the ten catalog theme names",
+            catalog_names=sorted(_DECK_THEME_CATALOG))
+    source = payload["source"]
+    if not isinstance(source, str) or source not in _DECK_THEME_SOURCES:
+        return None, None, refusals.refuse(
+            400, f"source must be one of {list(_DECK_THEME_SOURCES)}")
+    return theme, source, None
+
+
+def _deck_theme_palette_dict(row: sqlite3.Row | None) -> dict:
+    """`GET`/`PUT /themes/palette`'s response shape. Every field `None`
+    before any write — `row` is `None` in that case, exactly as
+    `store.deck_theme_palette` returns before Deck has ever written."""
+    if row is None:
+        return {"catalog": None, "themes": None, "digest": None,
+                "updated_at": None, "updated_by": None}
+    return {"catalog": row["catalog"], "themes": json.loads(row["themes"]),
+            "digest": row["digest"], "updated_at": row["updated_at"],
+            "updated_by": row["updated_by"]}
+
+
+def _deck_project_theme_dict(row: sqlite3.Row) -> dict:
+    """One project's entry in `GET /themes/projects`, and `PUT
+    /projects/{slug}/theme`'s own response — the same four fields, since
+    the route's own docstring says it answers "in the shape `GET
+    /themes/projects` serves one"."""
+    return {"theme": row["theme"], "source": row["source"],
+            "updated_at": row["updated_at"], "updated_by": row["updated_by"]}
+
+
+@app.put("/themes/palette")
+async def set_deck_theme_palette_route(request: Request):
+    """Replace the whole Deck theme palette (CQ·272, platform/contracts/
+    library-protocol §6.10). Body: `{"catalog": "<label>", "themes": {...}}`
+    — the ten catalog theme names, each `{light, dark}` of `{accent,
+    on_accent, wash, on_wash}` hex colours. Returns the stored palette, in
+    the shape `GET /themes/palette` serves.
+
+    **Gated on `theme.write`, a grant-only capability of its own**
+    (`identity.py`'s comment for why): only Deck's credential, once it
+    names the capability in `grants`, may call this.
+
+    **The digest is computed here, on write, with the formula §6.10
+    fixes** (`hashlib.sha256` of `themes` serialised with sorted keys and
+    no whitespace) — `store.set_deck_theme_palette` stores it rather than
+    recomputing it, so `GET /themes/palette` never has to.
+
+    **Additive under `Library-Protocol: 1`.** A Library that predates this
+    section answers 404; nothing calls this route yet, so there is no
+    predating client to break.
+    """
+    ident, err = _identify(request)
+    if err:
+        return err
+    if not identity.authorized(ident, "theme.write"):
+        return refusals.forbidden("theme.write")
+    if (err := _reject_unknown_params(request, set())):
+        return err
+    try:
+        payload = await request.json()
+    except (ValueError, TypeError):
+        return refusals.refuse(400, "body must be a JSON object")
+    catalog, themes, err = _validate_deck_palette_body(payload)
+    if err:
+        return err
+    digest = hashlib.sha256(
+        json.dumps(themes, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    try:
+        row = await run_in_threadpool(
+            store.set_deck_theme_palette, actor=ident.actor, catalog=catalog,
+            themes=themes, digest=digest)
+    except store.WritesDisabled as e:
+        return refusals.refuse(503, "the Library is not the write path yet",
+                               hint=str(e))
+    return _deck_theme_palette_dict(row)
+
+
+@app.get("/themes/palette")
+async def get_deck_theme_palette_route(request: Request):
+    """The stored Deck theme palette (CQ·272, §6.10): `catalog`, `themes`,
+    `digest`, `updated_at` and `updated_by`, every field `None` before
+    Deck has ever written one.
+
+    **Gated on `registry.read`**, the same grant-only capability `GET
+    /registry` takes: both read a fact about the project registry's crews
+    rather than acting on Deck's own write surface, and Orient's credential
+    already holds it.
+    """
+    ident, err = _identify(request)
+    if err:
+        return err
+    if not identity.authorized(ident, "registry.read"):
+        return refusals.forbidden("registry.read")
+    if (err := _reject_unknown_params(request, set())):
+        return err
+    row = await run_in_threadpool(store.deck_theme_palette)
+    return _deck_theme_palette_dict(row)
+
+
+@app.put("/projects/{slug}/theme")
+async def set_deck_project_theme_route(slug: str, request: Request):
+    """Replace one project's Deck theme (CQ·272, §6.10). Body:
+    `{"theme": "<catalog name>", "source": "crews-d" | "hash"}`. `slug`
+    must be a project slug exactly as `GET /registry` serves it — an alias,
+    or a name the registry does not hold, is refused. Returns the stored
+    row, in the shape `GET /themes/projects` serves one.
+
+    **Gated on `theme.write`**, the same capability `PUT /themes/palette`
+    takes.
+
+    **The slug is checked against the live project registry, never
+    resolved through an alias** — `projects.projects()`'s keys are exactly
+    the registry's own project slugs, metadata stripped, so a name that
+    only an entry's `aliases` list carries is refused the same way an
+    unknown name is.
+
+    **A private crew's slug is refused the same way as a slug the registry
+    does not hold, status and body both** (security-reviewer on
+    knowledge#1328's §6.10, round 1). `theme.write` carries no
+    `registry.read`, so without this a caller holding only `theme.write`
+    could probe a guessed slug and tell a private crew's existence from an
+    unregistered name by the status code alone — the existence oracle
+    §8's single 404 and §6.4's `POST /ledger-entries` both close for the
+    same reason.
+    "Private" is `_black_box_names()`'s union, the one `POST /ledger-entries`
+    reads: a truthy `private` on the entry, or a black-box registration.
+
+    **503, nothing written, when the registry cannot be read** — the same
+    `projects.available()` gate `POST /people/{person_id}/projects` already
+    uses, rather than reading an unreadable registry as "no project exists".
+    """
+    ident, err = _identify(request)
+    if err:
+        return err
+    if not identity.authorized(ident, "theme.write"):
+        return refusals.forbidden("theme.write")
+    if (err := _reject_unknown_params(request, set())):
+        return err
+    try:
+        payload = await request.json()
+    except (ValueError, TypeError):
+        return refusals.refuse(400, "body must be a JSON object")
+    theme, source, err = _validate_deck_project_theme_body(payload)
+    if err:
+        return err
+    if not await run_in_threadpool(projects.available):
+        return refusals.refuse(503, "the project registry is unavailable")
+    known = await run_in_threadpool(projects.projects)
+    # THE WHOLE BLACK-BOX UNION, as `POST /ledger-entries` checks it: a crew
+    # that registered itself as a black box is one whether or not its
+    # registry entry says `private`. Gated on `WRITES_ENABLED` like that
+    # route, because the registration half reads the vault, which need not
+    # exist during the shadow, when the write below refuses 503 anyway.
+    # READ BEFORE ANY SLUG CHECK, for every slug, so an unknown slug pays
+    # the same vault read as a black-box one and the two cannot be told
+    # apart by time either (reviewer, library#381 round 2).
+    black_box = frozenset()
+    if store.WRITES_ENABLED:
+        black_box = await _black_box_names()
+        if black_box is None:
+            return refusals.refuse(503, "the project registry is unavailable")
+    # A TRUTHY `private`, not `is True`: `private_repos()` counts `"true"`
+    # and `1` as private, and a hand-edited registry file loaded with
+    # `load_project_registry.py --replace` can carry either (reviewer,
+    # library#381 round 1).
+    if (slug not in known or known[slug].get("private")
+            or slug.strip().casefold() in black_box):
+        return refusals.refuse(
+            400, f"{slug!r} is not a project slug the registry holds")
+    try:
+        row = await run_in_threadpool(
+            store.set_deck_project_theme, actor=ident.actor, slug=slug,
+            theme=theme, source=source)
+    except store.WritesDisabled as e:
+        return refusals.refuse(503, "the Library is not the write path yet",
+                               hint=str(e))
+    return _deck_project_theme_dict(row)
+
+
+@app.get("/themes/projects")
+async def get_deck_project_themes_route(request: Request):
+    """Every project's stored Deck theme (CQ·272, §6.10): `projects`, keyed
+    by project slug, each `{theme, source, updated_at, updated_by}`. A
+    project Deck has never written, or one the registry no longer holds, is
+    absent.
+
+    **Gated on `registry.read`**, the same capability `GET /themes/palette`
+    takes, for the same reason.
+
+    **Filtered to the registry's current project slugs, read the same way
+    `PUT /projects/{slug}/theme` checks one** (`projects.projects()`'s
+    keys) — a `deck_project_themes` row outlives its slug's removal from
+    the registry (`load_project_registry.py --replace --remove`), so this
+    filters on every read rather than deleting the row, or relying on the
+    registry loader to clean it up.
+
+    **503, nothing filtered, when the registry cannot be read** — the same
+    `projects.available()` gate the write route uses: an unreadable
+    registry cannot tell this route which rows are still current, so it
+    refuses rather than serving every row unfiltered.
+    """
+    ident, err = _identify(request)
+    if err:
+        return err
+    if not identity.authorized(ident, "registry.read"):
+        return refusals.forbidden("registry.read")
+    if (err := _reject_unknown_params(request, set())):
+        return err
+    if not await run_in_threadpool(projects.available):
+        return refusals.refuse(503, "the project registry is unavailable")
+    known = await run_in_threadpool(projects.projects)
+    rows = await run_in_threadpool(store.deck_project_themes)
+    return {"projects": {row["slug"]: _deck_project_theme_dict(row)
+                         for row in rows if row["slug"] in known}}
 
 
 def _effective_projects(person_id: str, ident: identity.Identity):
@@ -16360,6 +19062,12 @@ async def _ack_visible(conn, ident: identity.Identity, signal_id: str) -> bool:
     response of its own to shape, and every caller already treats "not
     visible" as the safe, narrower answer for every OTHER reason a signal
     might not qualify.
+
+    **A third lookup, on the Depository catalogue, on a miss in both**
+    (archives-depository.md §3, Depository slice 3). Visibility is all
+    this asks — never the content — so, like the dedup check, this never
+    opens a volume; the catalogue's own `product`/`kind`/`privacy_class`
+    columns are enough.
     """
     wall, wall_params = _customer_wall(ident)
     row = conn.execute(
@@ -16369,6 +19077,11 @@ async def _ack_visible(conn, ident: identity.Identity, signal_id: str) -> bool:
         row = conn.execute(
             f"SELECT product, kind FROM cold.signals WHERE id = ?{wall}",
             [signal_id, *wall_params]).fetchone()
+    if row is None:
+        row = store.catalogue_row_or_absent(
+            conn,
+            f"SELECT product, kind FROM depository_catalogue WHERE id = ?{wall}",
+            [signal_id, *wall_params])
     if row is None or not identity.in_scope(ident, row["product"]):
         return False
     if _is_handoff(row["kind"]) and await run_in_threadpool(
@@ -17380,6 +20093,18 @@ async def list_ledgers(request: Request):
     a separate field. The subscriptions are reported one key apiece and
     never summed with each other or with `gateway` anywhere in this
     response.
+
+    **`caps.subscription_cap_usd`, and `state` reading `subscription_capped`,
+    are served only from Library-Protocol 1.4** (platform/decisions/0109).
+    Below 1.4 this response is byte-for-byte what it was before that cap
+    existed: `caps` carries only the four keys it always has, and `state`
+    is `store.ledger_state`'s own answer, which never reads the
+    subscription axis at all, not `store.ledger_state_with_subscription`'s,
+    even for a ledger a human HAS given a subscription cap. A 1.4+ caller
+    sees the combined state instead, so the one ledger whose subscription
+    cap is crossed but whose enforceable axis is not reads differently by
+    version, which is additive: the same contract every other minor in this
+    file keeps.
     """
     ident, err = _identify(request)
     if err:
@@ -17389,6 +20114,7 @@ async def list_ledgers(request: Request):
     if (err := _reject_unknown_params(
             request, {"limit", "offset", "scope_id"})):
         return err
+    minor = request.state.protocol_minor
     limit, offset, err = _page(request)
     if err:
         return err
@@ -17440,6 +20166,31 @@ async def list_ledgers(request: Request):
                                                           "subscription")
             openai_subscription_total = store.ledger_lane_total(
                 conn, r["id"], day, "openai-subscription")
+            caps = {
+                "warn_usd": (r["warn_usd_micro"] / 1_000_000
+                            if r["warn_usd_micro"] is not None else None),
+                "soft_cap_usd": (r["soft_cap_usd_micro"] / 1_000_000
+                                if r["soft_cap_usd_micro"] is not None else None),
+                "hard_cap_usd": (r["hard_cap_usd_micro"] / 1_000_000
+                                if r["hard_cap_usd_micro"] is not None else None),
+                "per_run_cap_usd": (r["per_run_cap_usd_micro"] / 1_000_000
+                                   if r["per_run_cap_usd_micro"] is not None
+                                   else None),
+            }
+            # SERVED, AND THE COMBINED STATE COMPUTED, ONLY FROM 1.4 — a
+            # client below that minor never asked for either and must see
+            # exactly what it saw before this cap existed (this route's own
+            # docstring).
+            if minor >= 4:
+                caps["subscription_cap_usd"] = (
+                    r["subscription_cap_usd_micro"] / 1_000_000
+                    if r["subscription_cap_usd_micro"] is not None else None)
+                nonenforceable_total = store.ledger_subscription_total(
+                    conn, r["id"], day)
+                state = store.ledger_state_with_subscription(
+                    r, row_total, nonenforceable_total)
+            else:
+                state = store.ledger_state(r, row_total)
             out.append({
                 "id": r["id"], "scope_kind": r["scope_kind"],
                 "scope_id": r["scope_id"], "day": day,
@@ -17448,18 +20199,8 @@ async def list_ledgers(request: Request):
                          "subscription": subscription_total / 1_000_000,
                          "openai-subscription":
                              openai_subscription_total / 1_000_000},
-                "caps": {
-                    "warn_usd": (r["warn_usd_micro"] / 1_000_000
-                                if r["warn_usd_micro"] is not None else None),
-                    "soft_cap_usd": (r["soft_cap_usd_micro"] / 1_000_000
-                                    if r["soft_cap_usd_micro"] is not None else None),
-                    "hard_cap_usd": (r["hard_cap_usd_micro"] / 1_000_000
-                                    if r["hard_cap_usd_micro"] is not None else None),
-                    "per_run_cap_usd": (r["per_run_cap_usd_micro"] / 1_000_000
-                                       if r["per_run_cap_usd_micro"] is not None
-                                       else None),
-                },
-                "state": store.ledger_state(r, row_total),
+                "caps": caps,
+                "state": state,
                 "granted_by": r["granted_by"], "updated_at": r["updated_at"],
             })
     finally:
@@ -17494,9 +20235,9 @@ async def _refuse_unbookable_product(product: str):
     its agent name in `agent`, and `GET /ledger-entries` and `GET /ledgers`
     served both back; `PUT /ledgers` could name one the same way. The
     private check is `create_signal`'s, for the same reasons its comment
-    gives: the union of `private_repos()` and `private_crew_names()`, plus
-    the black-box registrations, failing closed when the registry cannot be
-    read.
+    gives: `_black_box_names()`'s union of `private_repos()` and
+    `private_crew_names()`, plus the black-box registrations, failing
+    closed when the registry cannot be read.
 
     **An unregistered product is refused too, which `create_signal` does
     not do.** A ledger is a project's (`store.LEDGER_SCOPES`), so a name the
@@ -17516,9 +20257,8 @@ async def _refuse_unbookable_product(product: str):
     One 404 for all three, the same one the scope check returns, so neither
     route is an oracle for which crews are black boxes.
     """
-    private = await run_in_threadpool(projects.private_repos)
-    crew_names = await run_in_threadpool(projects.private_crew_names)
-    if private is None or crew_names is None:
+    black_box = await _black_box_names()
+    if black_box is None:
         return refusals.refuse(
             503, "the project registry could not be read, so a black-box "
                  "crew cannot be told apart from an ordinary one, and no "
@@ -17529,12 +20269,18 @@ async def _refuse_unbookable_product(product: str):
     if not resolved:
         return refusals.not_found(), None
     names = {product.casefold(), resolved.strip().casefold()}
-    if names & (private | crew_names):
-        return refusals.not_found(), None
-    registered = await run_in_threadpool(store.black_box_registration_crews)
-    if names & registered:
+    if names & black_box:
         return refusals.not_found(), None
     return None, resolved
+
+
+# The route's documented set below Library-Protocol 1.4. `subscription_cap_usd`
+# joins it only at 1.4 and above (`grant_ledger`'s own minor gate) — kept as
+# its own frozenset rather than folded into `LEDGER_SCOPES`-style constants
+# in store.py, since this one is a wire shape rather than a storage concern.
+_LEDGER_GRANT_KEYS = frozenset({
+    "scope_kind", "scope_id", "acting_human", "warn_usd", "soft_cap_usd",
+    "hard_cap_usd", "per_run_cap_usd"})
 
 
 @app.put("/ledgers")
@@ -17572,6 +20318,17 @@ async def grant_ledger(request: Request):
     no part in the warn/soft/hard ordering, changes no ledger `state`, and
     `agentctl` is what enforces it, including the kill — this route only
     stores the number a human set.
+
+    **`subscription_cap_usd`, served and accepted only from Library-Protocol
+    1.4** (platform/decisions/0109), is independently settable the same way
+    and bounds the day's non-enforceable total (`store.ledger_subscription_total`)
+    rather than the project's enforceable one — also excluded from the
+    warn/soft/hard ordering, but unlike `per_run_cap_usd` it DOES change this
+    ledger's reported `state` and DOES refuse a checkout once reached
+    (`_refuse_on_capped_ledger`). Sent below 1.4, it alone is refused, while
+    every other name this route does not read is still ignored as before. A
+    body that omits it keeps the stored subscription cap at every version,
+    and an explicit null clears it.
     """
     ident, err = _identify(request)
     if err:
@@ -17589,6 +20346,19 @@ async def grant_ledger(request: Request):
         return refusals.refuse(400, "body must be a JSON object")
     if not isinstance(payload, dict):
         return refusals.refuse(400, "body must be a JSON object")
+    minor = request.state.protocol_minor
+    # ONLY `subscription_cap_usd` IS REFUSED BELOW 1.4. This route has always
+    # ignored a name it does not read, and a minor never changes the answer
+    # to a request that does not use it, so every other unread name is still
+    # ignored at every version. This one name is refused rather than ignored
+    # because ignoring it would tell a human who typed a subscription cap
+    # that it was set when nothing was stored.
+    if minor < 4 and "subscription_cap_usd" in payload:
+        return refusals.refuse(
+            400, "subscription_cap_usd is served from Library-Protocol 1.4",
+            hint="send Library-Protocol: 1.4 to set a subscription cap",
+            unknown=["subscription_cap_usd"],
+            supported=sorted(_LEDGER_GRANT_KEYS))
     human, attest_err = identity.attested_human(ident, payload)
     if attest_err:
         return refusals.refuse(403, attest_err["error"])
@@ -17640,41 +20410,61 @@ async def grant_ledger(request: Request):
     per_run_cap, err = _optional_amount(payload, "per_run_cap_usd")
     if err:
         return err
+    subscription_cap, err = _optional_amount(payload, "subscription_cap_usd")
+    if err:
+        return err
+    grant = {
+        "scope_kind": scope_kind, "scope_id": scope_id,
+        "warn_usd_micro": round(warn * 1_000_000) if warn is not None else None,
+        "soft_cap_usd_micro": (round(soft_cap * 1_000_000)
+                               if soft_cap is not None else None),
+        "hard_cap_usd_micro": (round(hard_cap * 1_000_000)
+                               if hard_cap is not None else None),
+        "per_run_cap_usd_micro": (round(per_run_cap * 1_000_000)
+                                  if per_run_cap is not None else None),
+        "granted_by": human,
+    }
+    # THE SUBSCRIPTION CAP CHANGES ONLY WHEN THE BODY NAMES IT. A request
+    # without the key, at any version, keeps the stored value
+    # (`store.upsert_ledger` reads the key's absence that way); an explicit
+    # null clears it. Orient's caps form sends the four older caps alone, so
+    # reading an absent key as null would erase a subscription cap on every
+    # save there. Below 1.4 the key cannot be present: the refusal above
+    # stopped it.
+    if "subscription_cap_usd" in payload:
+        grant["subscription_cap_usd_micro"] = (
+            round(subscription_cap * 1_000_000)
+            if subscription_cap is not None else None)
     try:
-        stored = await run_in_threadpool(store.upsert_ledger, {
-            "scope_kind": scope_kind, "scope_id": scope_id,
-            "warn_usd_micro": round(warn * 1_000_000) if warn is not None else None,
-            "soft_cap_usd_micro": (round(soft_cap * 1_000_000)
-                                   if soft_cap is not None else None),
-            "hard_cap_usd_micro": (round(hard_cap * 1_000_000)
-                                   if hard_cap is not None else None),
-            "per_run_cap_usd_micro": (round(per_run_cap * 1_000_000)
-                                      if per_run_cap is not None else None),
-            "granted_by": human,
-        })
+        stored = await run_in_threadpool(store.upsert_ledger, grant)
     except store.WritesDisabled as e:
         return refusals.refuse(503, "the Library is not the write path yet",
                                hint=str(e))
     except ValueError as e:
         return refusals.refuse(400, str(e))
+    caps = {
+        "warn_usd": (stored["warn_usd_micro"] / 1_000_000
+                    if stored["warn_usd_micro"] is not None else None),
+        "soft_cap_usd": (stored["soft_cap_usd_micro"] / 1_000_000
+                        if stored["soft_cap_usd_micro"] is not None else None),
+        "hard_cap_usd": (stored["hard_cap_usd_micro"] / 1_000_000
+                        if stored["hard_cap_usd_micro"] is not None else None),
+        "per_run_cap_usd": (stored["per_run_cap_usd_micro"] / 1_000_000
+                           if stored["per_run_cap_usd_micro"] is not None
+                           else None),
+    }
+    if minor >= 4:
+        caps["subscription_cap_usd"] = (
+            stored["subscription_cap_usd_micro"] / 1_000_000
+            if stored["subscription_cap_usd_micro"] is not None else None)
     return {"id": stored["id"], "scope_kind": stored["scope_kind"],
-            "scope_id": stored["scope_id"],
-            "caps": {
-                "warn_usd": (stored["warn_usd_micro"] / 1_000_000
-                            if stored["warn_usd_micro"] is not None else None),
-                "soft_cap_usd": (stored["soft_cap_usd_micro"] / 1_000_000
-                                if stored["soft_cap_usd_micro"] is not None else None),
-                "hard_cap_usd": (stored["hard_cap_usd_micro"] / 1_000_000
-                                if stored["hard_cap_usd_micro"] is not None else None),
-                "per_run_cap_usd": (stored["per_run_cap_usd_micro"] / 1_000_000
-                                   if stored["per_run_cap_usd_micro"] is not None
-                                   else None),
-            },
+            "scope_id": stored["scope_id"], "caps": caps,
             "acting_human": human, "attested_by": ident.actor}
 
 
 async def _signal_ledger_threshold_crossed(ledger, day: str, total_micro: int,
-                                           threshold: str) -> None:
+                                           threshold: str,
+                                           cards_revoked: int | None) -> None:
     """The Archives record for a ledger newly crossing `threshold`.
 
     **`dedup_key` is `ledger-threshold:{ledger_id}:{day}:{threshold}`**, so this
@@ -17686,10 +20476,31 @@ async def _signal_ledger_threshold_crossed(ledger, day: str, total_micro: int,
     Best-effort and after the write commits, the same shape
     `_signal_course_status_anomaly` uses: a failure recording the signal must
     not undo the spend that already landed.
+
+    **`cards_revoked` is `store.record_spend`'s own count of the library
+    cards a `hard_cap` crossing just ended, and `None` on `warn`, `soft_cap`
+    or `subscription_cap`** (library/specs/library-card-credential-and-revocation-plan
+    §5; platform/decisions/0109 for `subscription_cap`, which revokes no
+    card) — carried into both `meta` and the body, since a signal that only
+    named the threshold would leave the one new fact of this change,
+    how many cards it revoked, unrecorded anywhere a reader of this
+    stream could see it.
+
+    **`total_micro` is the caller's to pick the right total for.** For
+    `subscription_cap` it is `store.ledger_subscription_total`'s figure, the
+    only total that threshold is ever compared against; for the other three
+    it is `store.ledger_total`'s enforceable one. This function itself reads
+    only whichever `cap_column` names below — it never adds the two.
     """
     cap_column = {"warn": "warn_usd_micro", "soft_cap": "soft_cap_usd_micro",
-                 "hard_cap": "hard_cap_usd_micro"}[threshold]
+                 "hard_cap": "hard_cap_usd_micro",
+                 "subscription_cap": "subscription_cap_usd_micro"}[threshold]
     cap_micro = ledger[cap_column]
+    body = (f"the ledger for {ledger['scope_id']!r} crossed its "
+            f"{threshold} threshold ({cap_micro / 1_000_000} USD) for "
+            f"{day}, at a total of {total_micro / 1_000_000} USD")
+    if cards_revoked is not None:
+        body += f", revoking {cards_revoked} library card(s)"
     row = {
         "id": f"sig_{store.new_ulid()}",
         "source": "library",
@@ -17699,13 +20510,12 @@ async def _signal_ledger_threshold_crossed(ledger, day: str, total_micro: int,
         "acting_human": None,
         "product": ledger["scope_id"],
         "stream": "chart-house",
-        "body": f"the ledger for {ledger['scope_id']!r} crossed its "
-                f"{threshold} threshold ({cap_micro / 1_000_000} USD) for "
-                f"{day}, at a total of {total_micro / 1_000_000} USD",
+        "body": body,
         "refs": json.dumps({"ledger_id": ledger["id"]}),
         "meta": json.dumps({"threshold": threshold, "day": day,
                             "cap_usd": cap_micro / 1_000_000,
-                            "total_usd": total_micro / 1_000_000}),
+                            "total_usd": total_micro / 1_000_000,
+                            "cards_revoked": cards_revoked}),
         "privacy_class": "internal",
         "dedup_key": f"ledger-threshold:{ledger['id']}:{day}:{threshold}",
         "produced_at": store.produced_now(),
@@ -17739,16 +20549,16 @@ async def report_spend(request: Request):
     losing the record of the money. The soft-cap refusal fires at checkout,
     against a ledger this route has already made honest.
 
-    **A hard cap is recorded and published here, and revokes nothing yet.**
-    The specification calls for the hard cap to revoke the tokens held by a
-    project's active runs. `POST /tokens/redeem` exists now and issues library
-    cards, but no route yet accepts a library card as a credential and
-    `POST /tokens/revoke` (issue_01M12NE155ABV0K2K50P6CBWKJ) is unbuilt. So a
-    hard-capped total is recorded, refuses admission the same way a soft cap
-    does (see `_refuse_on_capped_ledger`), and is published as a
-    `ledger.threshold-crossed` signal — and nothing here ends an
-    already-running agent's card. Revocation attaches when that credential
-    path and `POST /tokens/revoke` land.
+    **A hard cap is recorded, published, and revokes the project's active
+    library cards, all inside `store.record_spend`'s one transaction.** A
+    hard-capped total is recorded, refuses admission the same way a soft
+    cap does (see `_refuse_on_capped_ledger`), is published as a
+    `ledger.threshold-crossed` signal naming `cards_revoked`, and ends
+    every active card on the project
+    (library/specs/library-card-credential-and-revocation-plan §5) — the
+    next call each of those cards makes is refused, and `_do_redeem`
+    refuses a slip minted before the crossing rather than let it mint one
+    more.
 
     **`epic_id` is DERIVED FROM `item_id`, never accepted from the caller** —
     `store.record_spend` resolves it inside the same transaction as the
@@ -17899,15 +20709,16 @@ async def report_spend(request: Request):
         # `GET /ledgers` both depend on that staying true.
         ledger = await run_in_threadpool(store.ensure_live_ledger, "project", product)
     try:
-        idempotent, entry, crossed = await run_in_threadpool(store.record_spend, {
-            "ledger_id": ledger["id"], "day": day,
-            "usd_micro": round(usd * 1_000_000), "source": source, "lane": lane,
-            "product": product, "reported_by": ident.actor,
-            "run_id": _opt(payload, "run_id"), "agent": _opt(payload, "agent"),
-            "model": _opt(payload, "model"), "item_id": _opt(payload, "item_id"),
-            "person": _opt(payload, "person"), "team": _opt(payload, "team"),
-            "dedup_key": _opt(payload, "dedup_key"),
-        })
+        idempotent, entry, crossed, cards_revoked = await run_in_threadpool(
+            store.record_spend, {
+                "ledger_id": ledger["id"], "day": day,
+                "usd_micro": round(usd * 1_000_000), "source": source, "lane": lane,
+                "product": product, "reported_by": ident.actor,
+                "run_id": _opt(payload, "run_id"), "agent": _opt(payload, "agent"),
+                "model": _opt(payload, "model"), "item_id": _opt(payload, "item_id"),
+                "person": _opt(payload, "person"), "team": _opt(payload, "team"),
+                "dedup_key": _opt(payload, "dedup_key"),
+            })
     except store.WritesDisabled as e:
         return refusals.refuse(503, "the Library is not the write path yet",
                                hint=str(e))
@@ -17946,16 +20757,37 @@ async def report_spend(request: Request):
     conn = store.connect()
     try:
         total = store.ledger_total(conn, ledger["id"], entry["day"])
+        subscription_total = store.ledger_subscription_total(
+            conn, ledger["id"], entry["day"])
     finally:
         conn.close()
     if crossed is not None:
-        await _signal_ledger_threshold_crossed(ledger, entry["day"], total, crossed)
+        # `subscription_cap` CROSSED THE SUBSCRIPTION TOTAL, NEVER THE
+        # ENFORCEABLE ONE — the signal names the total the cap it crossed
+        # actually reads, matching `_refuse_on_capped_ledger`'s own split.
+        crossing_total = (subscription_total if crossed == "subscription_cap"
+                         else total)
+        await _signal_ledger_threshold_crossed(
+            ledger, entry["day"], crossing_total, crossed, cards_revoked)
+    # THE RESPONSE NAMES THE SUBSCRIPTION AXIS ONLY FROM 1.4. Below it,
+    # `state` is `store.ledger_state`'s own answer and a `subscription_cap`
+    # crossing reads `crossed: null`, so a client built before this cap
+    # never sees a value it does not know. The crossing is still published
+    # as a signal above, and checkout still refuses, at every version.
+    if request.state.protocol_minor >= 4:
+        state = store.ledger_state_with_subscription(
+            ledger, total, subscription_total)
+        reported_crossed = crossed
+    else:
+        state = store.ledger_state(ledger, total)
+        reported_crossed = None if crossed == "subscription_cap" else crossed
     return {"recorded": True, "idempotent": idempotent, "id": entry["id"],
             "ledger_id": ledger["id"], "day": entry["day"],
             "usd": entry["usd_micro"] / 1_000_000, "lane": entry["lane"],
             "total_usd": total / 1_000_000,
-            "state": store.ledger_state(ledger, total),
-            "crossed": crossed, "epic_id": entry["epic_id"]}
+            "state": state,
+            "crossed": reported_crossed, "epic_id": entry["epic_id"],
+            "cards_revoked": cards_revoked}
 
 
 @app.post("/ledger-entries/{entry_id}/void")
@@ -18023,12 +20855,25 @@ async def void_ledger_entry(request: Request, entry_id: str):
         ledger = conn.execute("SELECT * FROM ledgers WHERE id = ?",
                               (stored["ledger_id"],)).fetchone()
         total = store.ledger_total(conn, stored["ledger_id"], stored["day"])
+        subscription_total = store.ledger_subscription_total(
+            conn, stored["ledger_id"], stored["day"])
     finally:
         conn.close()
+    # THE SAME VERSION GATE AS `GET /ledgers` AND `POST /ledger-entries`: from
+    # 1.4 `state` reads the subscription axis too, so voiding a subscription
+    # entry reports the state that ledger now has; below 1.4 it is
+    # `store.ledger_state`'s answer, as before.
+    if ledger is None:
+        state = None
+    elif request.state.protocol_minor >= 4:
+        state = store.ledger_state_with_subscription(
+            ledger, total, subscription_total)
+    else:
+        state = store.ledger_state(ledger, total)
     return {"already_voided": already_voided,
             "entry": store.ledger_entry_dict(stored),
             "total_usd": total / 1_000_000,
-            "state": store.ledger_state(ledger, total) if ledger else None,
+            "state": state,
             "acting_human": human, "attested_by": ident.actor}
 
 
@@ -18226,6 +21071,47 @@ async def list_sessions(request: Request):
             "generated_at": snap.get("generated_at")}
 
 
+def _ledger_entry_cursor(row) -> str:
+    """The opaque token that resumes a `GET /ledger-entries` listing after
+    `row` — `_signal_cursor`'s counterpart for this route's own order, `at
+    DESC, id`, over `ledger_entries` rather than `signals`."""
+    return f"{row['at']}{_CURSOR_SEP}{row['id']}"
+
+
+def _ledger_cursor_clause(raw: str) -> tuple[str, list, JSONResponse | None]:
+    """A keyset predicate resuming a `GET /ledger-entries` listing after the
+    row `raw` names — `_cursor_clause`'s counterpart for this route's own
+    order.
+
+    **This is the fix for `issue_01M7VDNJ5YCQ9G7M00YTZNSW36`.** `MAX_OFFSET`
+    refuses an offset past 10,000, and a single day has held more
+    `ledger_entries` rows than that since 2026-11-18, so offset paging cannot
+    reach the rest of it. A keyset walk has no depth limit, for the same
+    reason `_cursor_clause` gives: it never counts the rows it has passed.
+
+    **No `order_param` to check, unlike `_cursor_clause`.** `GET
+    /ledger-entries` takes no `order` parameter at all — it sorts one way,
+    `at DESC, id` ascending within a tie — so every cursor this route mints
+    is walkable by construction; there is no second order for a client to
+    mint a cursor from `_cursor_walkable` would have to distinguish.
+
+    STRICTLY AFTER the named row IN THAT ORDER: an earlier `at`, or the same
+    `at` and a HIGHER `id`, for the same reason `_cursor_clause` gives for
+    `ingested_at`/`id` — rows sharing one instant are ordinary here too, and
+    getting the id half backwards drops or repeats a tied row at a page
+    boundary.
+    """
+    at, sep, ident_part = raw.partition(_CURSOR_SEP)
+    if not sep or not at or not ident_part:
+        return "", [], refusals.refuse(
+            400, "cursor is malformed",
+            hint="pass back the `next_cursor` a previous page returned, "
+                 "unchanged — it is opaque and this service composes it",
+            cursor=raw)
+    return (" AND (at < ? OR (at = ? AND id > ?))",
+            [at, at, ident_part], None)
+
+
 @app.get("/ledger-entries")
 async def list_ledger_entries(request: Request):
     """The individual spend entries behind a ledger's total.
@@ -18252,15 +21138,42 @@ async def list_ledger_entries(request: Request):
     rule every other ordered query in this file follows, so a row landing on two
     pages or on neither under LIMIT/OFFSET is not left to whatever order SQLite
     happens to return ties in.
+
+    **`cursor` pages past `MAX_OFFSET`, served from Library-Protocol 1.3**
+    (`issue_01M7VDNJ5YCQ9G7M00YTZNSW36`): a day holding more than 10,000
+    entries has no offset that reaches its tail, the same gap `GET /signals`
+    closed first (see `_cursor_clause`). Below 1.3 `cursor` is refused the
+    same way any name this route does not read is, so a client built before
+    this change sees nothing different. `cursor` and an explicit `offset`
+    are refused together — two answers to one question.
+
+    **The next-page token travels under `next_cursor`, `GET /signals`' own
+    name for it, never under `cursor`.** `GET /signals` already uses
+    `cursor` in the body to echo the cursor a request sent, and a sibling
+    route minting the next page's token under that same key would hand a
+    client sharing one pager across both routes the wrong row for the other
+    (`_cursor_clause`'s own comment names the bug one route mixing mint and
+    consume already caused once). `next_cursor` is present on every page at
+    1.3 or above — including an `offset` page, so a caller can switch to
+    the walk at the boundary `MAX_OFFSET` would otherwise refuse — and null
+    on the last page. `cursor` in the body echoes the cursor the request
+    sent, present only when one was sent, exactly as `GET /signals` does.
+    Below 1.3 neither key appears.
     """
     ident, err = _identify(request)
     if err:
         return err
     if not identity.authorized(ident, "ledger.read"):
         return refusals.forbidden("ledger.read")
-    if (err := _reject_unknown_params(request, {
-            "limit", "offset", "product", "day", "from", "to", "source",
-            "run_id", "item_id", "epic_id"})):
+    allowed_params = {
+        "limit", "offset", "product", "day", "from", "to", "source",
+        "run_id", "item_id", "epic_id"}
+    minor = request.state.protocol_minor
+    if minor >= 3:
+        allowed_params |= {"cursor"}
+    if (err := _reject_unknown_params(
+            request, allowed_params,
+            minor_locked={"cursor": "Library-Protocol: 1.3"})):
         return err
     limit, offset, err = _page(request)
     if err:
@@ -18312,18 +21225,62 @@ async def list_ledger_entries(request: Request):
     if (epic_id := request.query_params.get("epic_id")):
         where += " AND epic_id = ?"
         params.append(epic_id)
+    # **A CURSOR AND AN OFFSET ARE TWO ANSWERS TO ONE QUESTION**, so taking
+    # both would mean silently honouring one — see `_cursor_clause`'s own
+    # route for the reason. An offset that arrived as the default zero is
+    # not a choice, which is why this reads presence rather than truthiness.
+    cursor = request.query_params.get("cursor")
+    if cursor is not None:
+        if request.query_params.get("offset") is not None:
+            return refusals.refuse(
+                400, "pass a cursor or an offset, not both",
+                hint="a cursor resumes where a page ended; an offset counts "
+                     "from the start. Honouring one and ignoring the other "
+                     "would be a different page than the caller asked for")
+        clause, cursor_params, err = _ledger_cursor_clause(cursor)
+        if err:
+            return err
+        where += clause
+        params += cursor_params
     conn = store.connect()
     try:
         total = conn.execute(
             f"SELECT COUNT(*) c FROM ledger_entries {where}", params).fetchone()["c"]
         rows = conn.execute(
             f"SELECT * FROM ledger_entries {where} ORDER BY at DESC, id "
-            f"LIMIT ? OFFSET ?", [*params, limit, offset]).fetchall()
+            f"LIMIT ? OFFSET ?",
+            [*params, limit, 0 if cursor else offset]).fetchall()
         out = [store.ledger_entry_dict(r) for r in rows]
     finally:
         conn.close()
-    return {"entries": out, "count": len(out), "total": total, "offset": offset,
-            "truncated": offset + len(out) < total}
+    # `total` counts what REMAINS on a cursor page, the same honest-for-a-walk
+    # number `GET /signals` reports, because the cursor clause is already
+    # part of `where` by the time it is computed above.
+    body = {"entries": out, "count": len(out), "total": total}
+    if cursor:
+        body["truncated"] = len(out) < total
+    else:
+        body["offset"] = offset
+        body["truncated"] = offset + len(out) < total
+    # **ONLY AT MINOR 1.3 OR ABOVE, AND UNDER `GET /signals`' OWN NAMES.** A
+    # client below 1.3 never asked for `cursor` and `_reject_unknown_params`
+    # would have refused it had it tried, so neither key appears for it
+    # either — the additive contract (protocol.py) means a client built
+    # before this change sees exactly what it always has.
+    #
+    # `cursor` echoes the request's own cursor, present only when one was
+    # sent — never the token for the next page, which is `next_cursor`,
+    # offered on every page (an `offset` page included, so a caller can
+    # switch to the walk at the boundary `MAX_OFFSET` would otherwise
+    # refuse) and null on the last one. Minting the next page under
+    # `cursor` is the bug this route does not repeat (see the docstring
+    # above and `_cursor_clause`'s own comment).
+    if minor >= 3:
+        if cursor:
+            body["cursor"] = cursor
+        body["next_cursor"] = (_ledger_entry_cursor(rows[-1])
+                               if rows and body["truncated"] else None)
+    return body
 
 
 def _validate_merge_identity(payload: dict):

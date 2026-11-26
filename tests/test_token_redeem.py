@@ -40,6 +40,8 @@ import credential_binding
 import identity
 import machine_identity
 import mtls
+import project_registry
+import projects
 import protocol
 import store
 import tls_ca
@@ -106,9 +108,15 @@ def _uri(machine):
 
 
 @pytest.fixture
-def base_client(tmp_path, monkeypatch):
+def base_client(tmp_path, monkeypatch, ledger_tables):
     """The app with its database, tokens and CA, and the plain listener's
-    client. `base_client.pki` carries what the TLS-shaped clients need."""
+    client. `base_client.pki` carries what the TLS-shaped clients need.
+
+    **`ledger_tables` is needed because redemption now reads a ledger**
+    (library/specs/library-card-credential-and-revocation-plan §5):
+    `_do_redeem`'s hard-cap refusal queries `ledgers` on every call, the
+    same reason `test_ledger_routes.py`'s own fixture needs it for
+    checkout."""
     db = tmp_path / "control.db"
     conn = sqlite3.connect(db)
     conn.executescript("""
@@ -119,13 +127,14 @@ def base_client(tmp_path, monkeypatch):
         CREATE TABLE call_slips (
             id TEXT PRIMARY KEY, item_id TEXT, product TEXT,
             claim_owner_label TEXT, issued_at TEXT, expires_at TEXT,
-            redeemed_at TEXT, grant_json TEXT, crew TEXT);
+            redeemed_at TEXT, grant_json TEXT, crew TEXT, entity TEXT);
         CREATE TABLE library_cards (
             id TEXT PRIMARY KEY, actor TEXT, product TEXT, item_id TEXT,
             slip_id TEXT UNIQUE, protocol_version INTEGER, state TEXT,
             issued_at TEXT, revoked_at TEXT, secret_sha256 TEXT UNIQUE,
             bound_machine TEXT, crew TEXT, profile TEXT,
-            revoked_cause TEXT, revoked_by TEXT, revocation_detail TEXT);
+            revoked_cause TEXT, revoked_by TEXT, revocation_detail TEXT,
+            entity TEXT);
         CREATE TABLE machine_certificates (
             id INTEGER PRIMARY KEY,
             machine TEXT NOT NULL,
@@ -153,6 +162,7 @@ def base_client(tmp_path, monkeypatch):
         "NULL, ?, '{}')", (_ts(days=1),))
     conn.commit()
     conn.close()
+    ledger_tables(db)
 
     tokens = tmp_path / "api-tokens.json"
     tokens.write_text(json.dumps({
@@ -197,11 +207,12 @@ def _db():
     return conn
 
 
-def _mint_slip(*, now=None, item_id="task_a", product="fennick", grant=None):
+def _mint_slip(*, now=None, item_id="task_a", product="fennick", grant=None,
+              entity=None):
     conn = _db()
     slip_id = call_slips.mint(conn, item_id=item_id, product=product,
                               claim_owner_label="checkout-owner", now=now,
-                              grant=grant)
+                              grant=grant, entity=entity)
     conn.commit()
     conn.close()
     return slip_id
@@ -302,6 +313,220 @@ def test_a_slip_minted_without_a_grant_redeems_with_grant_null(client):
     assert r.json()["grant"] is None
 
 
+# --- §2.7: a card's entity (CQ·265) -----------------------------------------
+#
+# Fixture entities are synthetic ("acme", "beta") and fixture crew slugs are
+# synthetic ("crew-acme", "crew-beta") — no real crew or entity name.
+
+ENTITY_A = "acme"
+ENTITY_B = "beta"
+CREW_A_AGENT = "agent-token-crew-acme"
+CREW_B_AGENT = "agent-token-crew-beta"
+
+
+@pytest.fixture
+def entity_client(base_client, monkeypatch):
+    """A client on the mutual-TLS listener as MACHINE, with `AGENT` (no
+    crew, no entity), `CREW_A_AGENT` (crew `crew-acme`, entity `acme`) and
+    `CREW_B_AGENT` (crew `crew-beta`, entity `beta`) all bound to it.
+
+    Builds its own registry and token file rather than layering onto
+    `client`'s, so a crew's entity resolves through the real
+    `project_registry`/`install_entities` path (contract §2.7 rule 1) the
+    same way a live credential's does.
+    """
+    conn = sqlite3.connect(store.DB_PATH)
+    conn.execute(
+        "CREATE TABLE project_registry (id INTEGER PRIMARY KEY, "
+        "slug TEXT NOT NULL UNIQUE, entry TEXT NOT NULL, "
+        "updated_at TEXT NOT NULL, updated_by TEXT NOT NULL)")
+    conn.executemany(
+        "INSERT INTO project_registry (slug, entry, updated_at, updated_by) "
+        "VALUES (?,?,?,?)",
+        # `crew-acme` claims `fennick`; `crew-beta` claims `marlow` — two
+        # DIFFERENT products, since the registry refuses to let two
+        # entities claim the same one (§6.8). `CREW_B_AGENT`'s test slip
+        # (below) is minted directly against `marlow`, with its own
+        # `entity` set to A anyway, to exercise the redeeming credential's
+        # own entity check in isolation from the ordinary product-scope
+        # wall — the real system would never let a `marlow`-scoped
+        # checkout mint an `acme`-entitied slip, since `marlow` itself
+        # belongs to `beta`.
+        [("crew-acme", json.dumps({"repos": ["fennick"], "entity": ENTITY_A}),
+          "2026-01-01 00:00:00", "t"),
+         ("crew-beta", json.dumps({"repos": ["marlow"], "entity": ENTITY_B}),
+          "2026-01-01 00:00:00", "t")])
+    conn.commit()
+    conn.close()
+    # `projects` caches its table-mode snapshot for `FRESHNESS_SECONDS`, so
+    # without a reload here this fixture can read the previous test's
+    # registry, and without the one at teardown the next test reads this
+    # one: `fennick` then resolves to `crew-acme`, a redemption looks for
+    # the ledger under that scope, finds none and issues a card (CQ·270).
+    projects.reload()
+
+    install_record = base_client.tmp / "install.json"
+    install_record.write_text(json.dumps({"entities": [ENTITY_A, ENTITY_B]}))
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD", install_record)
+
+    tokens = json.loads((base_client.tmp / "api-tokens.json").read_text())
+    tokens[CREW_A_AGENT] = {"name": "crew-acme-agent", "products": ["fennick"],
+                            "crew": "crew-acme", "grants": ["token.read"]}
+    tokens[CREW_B_AGENT] = {"name": "crew-beta-agent", "products": ["marlow"],
+                            "crew": "crew-beta"}
+    (base_client.tmp / "api-tokens.json").write_text(json.dumps(tokens))
+
+    cert, _ = _machine_cert(base_client, MACHINE)
+    _register(store.DB_PATH, MACHINE, _der(cert))
+    _bind(store.DB_PATH, AGENT, MACHINE)
+    _bind(store.DB_PATH, CREW_A_AGENT, MACHINE)
+    _bind(store.DB_PATH, CREW_B_AGENT, MACHINE)
+    yield TestClient(_OverMTLS(libapp.app, _der(cert), _uri(MACHINE)))
+    projects.reload()
+
+
+def test_a_card_minted_by_an_entity_a_credential_carries_that_entity(
+        entity_client):
+    slip_id = _mint_slip(entity=ENTITY_A)
+    r = entity_client.post(
+        "/tokens/redeem", json={"slip_id": slip_id, "entity": ENTITY_A},
+        headers=_h(CREW_A_AGENT))
+    assert r.status_code == 200, r.text
+    assert r.json()["entity"] == ENTITY_A
+    assert _cards()[0]["entity"] == ENTITY_A
+
+    card_id = r.json()["card_id"]
+    read = entity_client.get(f"/tokens/{card_id}", headers=_h(CREW_A_AGENT))
+    assert read.status_code == 200, read.text
+    assert read.json()["entity"] == ENTITY_A
+
+
+def test_a_card_minted_by_a_crewless_credential_reads_null_entity(
+        entity_client):
+    """`AGENT` names no crew and resolves no entity (§2.7 rule 3); the card
+    its checkout would mint carries `entity: null`, served as such by `GET
+    /tokens/{card_id}` — `test_token_revoke.py` covers that route's own
+    shape in isolation, this is the minting half, through the real route."""
+    slip_id = _mint_slip(entity=None)
+    r = _redeem(entity_client, slip_id, token=AGENT)
+    assert r.status_code == 200, r.text
+    assert r.json()["entity"] is None
+    assert _cards()[0]["entity"] is None
+
+    card_id = r.json()["card_id"]
+    read = entity_client.get(f"/tokens/{card_id}", headers=_h(CREW_A_AGENT))
+    assert read.status_code == 200, read.text
+    assert read.json()["entity"] is None
+
+
+def test_redeeming_an_entitied_slip_with_no_body_entity_is_refused(
+        entity_client):
+    slip_id = _mint_slip(entity=ENTITY_A)
+    r = entity_client.post("/tokens/redeem", json={"slip_id": slip_id},
+                           headers=_h(CREW_A_AGENT))
+    assert r.status_code == 403, r.text
+    assert r.json() == {"error": "the slip belongs to another entity",
+                        "reason": "entity_mismatch"}
+    assert ENTITY_A not in r.text
+    _assert_refused_and_nothing_written(slip_id)
+
+
+def test_redeeming_an_entitied_slip_with_the_wrong_body_entity_is_refused(
+        entity_client):
+    slip_id = _mint_slip(entity=ENTITY_A)
+    r = entity_client.post(
+        "/tokens/redeem", json={"slip_id": slip_id, "entity": ENTITY_B},
+        headers=_h(CREW_A_AGENT))
+    assert r.status_code == 403, r.text
+    assert r.json() == {"error": "the slip belongs to another entity",
+                        "reason": "entity_mismatch"}
+    assert ENTITY_A not in r.text and ENTITY_B not in r.text
+    _assert_refused_and_nothing_written(slip_id)
+
+
+def test_redeeming_an_entitied_slip_from_an_entity_b_credential_is_refused(
+        entity_client):
+    """The body names the slip's own entity correctly, but the redeeming
+    credential's own entity differs — refused the same way (contract §2.7:
+    "a redeeming credential that itself has an entity other than the
+    slip's is refused the same way"). Minted against `marlow`, the one
+    product `CREW_B_AGENT` can see at all, with `entity` set to A anyway —
+    see `entity_client`'s own docstring for why that is the slip this
+    check needs."""
+    slip_id = _mint_slip(item_id="task_a", product="marlow", entity=ENTITY_A)
+    r = entity_client.post(
+        "/tokens/redeem", json={"slip_id": slip_id, "entity": ENTITY_A},
+        headers=_h(CREW_B_AGENT))
+    assert r.status_code == 403, r.text
+    assert r.json() == {"error": "the slip belongs to another entity",
+                        "reason": "entity_mismatch"}
+    _assert_refused_and_nothing_written(slip_id)
+
+
+def test_a_crewless_credential_redeems_an_entitied_slip_when_the_body_names_it(
+        entity_client):
+    """`AGENT` has no entity of its own (§2.7 rule 3), so the guard's
+    own-entity half never refuses it — the case contract §2.7 names for an
+    Individuator serving several entities ("redemption's check on the
+    redeeming credential's own entity never refuses it")."""
+    slip_id = _mint_slip(entity=ENTITY_A)
+    r = entity_client.post(
+        "/tokens/redeem", json={"slip_id": slip_id, "entity": ENTITY_A},
+        headers=_h(AGENT))
+    assert r.status_code == 200, r.text
+    assert r.json()["entity"] == ENTITY_A
+    assert _cards()[0]["entity"] == ENTITY_A
+
+
+@pytest.mark.parametrize("body", [{}, {"entity": ENTITY_B}],
+                         ids=["no_entity", "wrong_entity"])
+def test_a_crewless_credential_still_fails_the_body_entity_check(
+        entity_client, body):
+    """The exemption above is from the own-entity half only — the body
+    check against the slip's entity still applies to a crewless
+    credential exactly as it does to an entitied one."""
+    slip_id = _mint_slip(entity=ENTITY_A)
+    r = entity_client.post(
+        "/tokens/redeem", json={"slip_id": slip_id, **body},
+        headers=_h(AGENT))
+    assert r.status_code == 403, r.text
+    assert r.json() == {"error": "the slip belongs to another entity",
+                        "reason": "entity_mismatch"}
+    _assert_refused_and_nothing_written(slip_id)
+
+
+def test_redeeming_an_entitied_slip_with_the_matching_entity_redeems(
+        entity_client):
+    slip_id = _mint_slip(entity=ENTITY_A)
+    r = entity_client.post(
+        "/tokens/redeem", json={"slip_id": slip_id, "entity": ENTITY_A},
+        headers=_h(CREW_A_AGENT))
+    assert r.status_code == 200, r.text
+    assert r.json()["entity"] == ENTITY_A
+    assert _slip_row(slip_id)["redeemed_at"] is not None
+
+
+def test_a_slip_with_no_entity_redeems_whatever_the_body_says(entity_client):
+    """A slip minted with no entity ignores `entity` entirely — redeems as
+    today whether the body names one or not, and whatever it names."""
+    slip_id = _mint_slip(entity=None)
+    r = entity_client.post(
+        "/tokens/redeem", json={"slip_id": slip_id, "entity": ENTITY_B},
+        headers=_h(CREW_A_AGENT))
+    assert r.status_code == 200, r.text
+    assert r.json()["entity"] is None
+
+
+def test_a_non_string_entity_in_the_body_is_refused_400(entity_client):
+    slip_id = _mint_slip(entity=ENTITY_A)
+    r = entity_client.post(
+        "/tokens/redeem", json={"slip_id": slip_id, "entity": 7},
+        headers=_h(CREW_A_AGENT))
+    assert r.status_code == 400
+    assert "entity" in r.json()["error"]
+    _assert_refused_and_nothing_written(slip_id)
+
+
 # --- mechanic 1: single-use, enforced against a race -----------------------
 
 
@@ -375,6 +600,93 @@ def test_an_expired_unredeemed_slip_is_refused(client):
     assert "expired" in r.json()["error"]
     assert _slip_row(slip_id)["redeemed_at"] is None, (
         "an expired slip must be refused, not silently marked redeemed")
+    assert _cards() == []
+
+
+# --- test 22: a slip minted before a hard-cap crossing is refused at
+# redemption, after the crossing commits
+# (library/specs/library-card-credential-and-revocation-plan §5) -----------
+
+
+def test_a_slip_minted_before_a_hard_cap_crossing_is_refused_at_redemption(
+        client):
+    """`_do_redeem`'s own hard-cap refusal: the slip existed before the
+    ledger crossed, but nothing redeemed it until after, so the redemption
+    sees the capped ledger and refuses — the slip stays unconsumed and no
+    card is issued."""
+    slip_id = _mint_slip()
+    ledger = store.upsert_ledger({
+        "scope_kind": "project", "scope_id": "fennick", "granted_by": "operator",
+        "warn_usd_micro": None, "soft_cap_usd_micro": None,
+        "hard_cap_usd_micro": 10_000_000})
+    # `_do_redeem` checks TODAY's total (`local_day()`), the same day the
+    # refusal has to name — a past day's crossing would not be the one it
+    # reads.
+    day = libapp.local_day()
+    store.record_spend({
+        "ledger_id": ledger["id"], "day": day, "usd_micro": 10_000_000,
+        "source": "agentctl", "product": "fennick", "reported_by": "t"})
+
+    r = _redeem(client, slip_id)
+    assert r.status_code == 409, r.text
+    assert r.json()["ledger"]["cap"] == "hard_cap"
+    assert _slip_row(slip_id)["redeemed_at"] is None
+    assert _cards() == []
+
+
+# --- a subscription-cap crossing does not reach redemption
+# (platform/decisions/0109: the decision names only checkout, and revokes
+# no card) -------------------------------------------------------------------
+
+
+def test_a_slip_minted_before_a_subscription_cap_crossing_still_redeems(client):
+    """The mirror of the hard-cap test above, with the opposite answer: a
+    subscription crossing stops checkout (`test_ledger_routes.py`) but
+    `_do_redeem` reuses `_refuse_on_capped_ledger` filtered to `hard_cap`
+    alone, so a slip minted before the crossing still redeems and a card is
+    still issued."""
+    slip_id = _mint_slip()
+    ledger = store.upsert_ledger({
+        "scope_kind": "project", "scope_id": "fennick", "granted_by": "operator",
+        "warn_usd_micro": None, "soft_cap_usd_micro": None,
+        "hard_cap_usd_micro": None, "subscription_cap_usd_micro": 1_000_000})
+    day = libapp.local_day()
+    _, _, crossed, cards_revoked = store.record_spend({
+        "ledger_id": ledger["id"], "day": day, "usd_micro": 10_000_000,
+        "source": "agentctl", "product": "fennick", "reported_by": "t",
+        "lane": "subscription"})
+    assert crossed == "subscription_cap"
+    assert cards_revoked is None
+
+    r = _redeem(client, slip_id)
+    assert r.status_code == 200, r.text
+    assert _slip_row(slip_id)["redeemed_at"] is not None
+    assert len(_cards()) == 1
+
+
+def test_a_mismatched_entity_is_refused_as_such_even_against_a_hard_capped_ledger(
+        entity_client):
+    """The §2.7 entity check runs before the §5 hard-cap refusal, so a
+    mismatched entity is reported as `entity_mismatch` whatever the ledger
+    reads — not as the hard-cap refusal `_refuse_on_capped_ledger` would
+    otherwise reach first."""
+    slip_id = _mint_slip(entity=ENTITY_A)
+    ledger = store.upsert_ledger({
+        "scope_kind": "project", "scope_id": "fennick", "granted_by": "operator",
+        "warn_usd_micro": None, "soft_cap_usd_micro": None,
+        "hard_cap_usd_micro": 10_000_000})
+    day = libapp.local_day()
+    store.record_spend({
+        "ledger_id": ledger["id"], "day": day, "usd_micro": 10_000_000,
+        "source": "agentctl", "product": "fennick", "reported_by": "t"})
+
+    r = entity_client.post(
+        "/tokens/redeem", json={"slip_id": slip_id, "entity": ENTITY_B},
+        headers=_h(CREW_A_AGENT))
+    assert r.status_code == 403, r.text
+    assert r.json() == {"error": "the slip belongs to another entity",
+                        "reason": "entity_mismatch"}
+    assert _slip_row(slip_id)["redeemed_at"] is None
     assert _cards() == []
 
 

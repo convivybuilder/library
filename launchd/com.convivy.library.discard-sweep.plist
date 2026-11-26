@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <!-- A TEMPLATE, NOT A LOADABLE PLIST: every path under the installing
+       user's home carries bin/install-library's home placeholder, and
+       launchd does not expand it. Never copy this file raw. Render it
+       through that script's internal render entry point; the comment
+       above that entry point gives the exact command. -->
+<dict>
+  <key>Label</key>
+  <string>com.convivy.library.discard-sweep</string>
+  <!-- DEPLOY-PINNED, the same rule every sibling plist in this directory
+       follows (platform/decisions/0059 rule 1): a timer invokes the sweep
+       from the deploy area, never the working checkout, because nobody is
+       testing anything when launchd fires this unattended.
+       discard_sweep.py is exported into ~/.local/deploy/library by
+       bin/install-library like every other tracked file, so it lands here
+       automatically on the next install — this file only names the
+       deploy-area path, it does not arrange for the script to be there.
+
+       BIN/INSTALL-LIBRARY DOES NOT INSTALL OR LOAD IT. Rendering it into
+       ~/Library/LaunchAgents and loading it is the operator's own step,
+       the same as cold-tier.plist and cert-expiry-check.plist. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>@@LIBRARY_HOME@@/.local/deploy/library/.venv/bin/python3</string>
+    <string>@@LIBRARY_HOME@@/.local/deploy/library/discard_sweep.py</string>
+  </array>
+  <!-- Omits the dry run flag: a sweep nobody applies thins nothing. `discard_sweep.py`
+       opens `LIBRARY_DB` and `LIBRARY_COLD_DB` through `store.py`,
+       `LIBRARY_VECTORS_DB` through `vectors.connect_rw` (itself a
+       `store.connect_rw` underneath, so it is refused exactly as every other
+       write is while `LIBRARY_WRITES_ENABLED` is unset — see that function's
+       own docstring), and `LIBRARY_BLOB_DIR` through `blobs.py` to quarantine
+       and finalize an unreferenced blob — every path the service's own plist
+       sets except `LIBRARY_API_TOKENS` and `LIBRARY_KNOWLEDGE_ROOT`, which
+       this script never reads. The deployed values here MUST match the
+       service's own plist — a divergence would sweep one database while the
+       running service reads another. -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>@@LIBRARY_HOME@@</string>
+    <key>LIBRARY_DB</key>
+    <string>@@LIBRARY_HOME@@/.library/library.db</string>
+    <key>LIBRARY_COLD_DB</key>
+    <string>@@LIBRARY_HOME@@/.library/cold.db</string>
+    <key>LIBRARY_VECTORS_DB</key>
+    <string>@@LIBRARY_HOME@@/.library/vectors.db</string>
+    <key>LIBRARY_BLOB_DIR</key>
+    <string>@@LIBRARY_HOME@@/.library/blobs</string>
+    <key>LIBRARY_WRITES_ENABLED</key>
+    <string>1</string>
+  </dict>
+  <key>WorkingDirectory</key>
+  <string>@@LIBRARY_HOME@@/.local/deploy/library</string>
+  <!-- A sweep, not a server, the same shape cold-tier and cert-expiry-check
+       both take: RunAtLoad picks up whatever the last run missed (a
+       restart, a sleep, a prior failure) as soon as the job loads.
+       StartCalendarInterval, not StartInterval, because the thinning rule
+       this sweep runs (library PR #358) is keyed to the past 48 hours and a
+       calendar week, so once a day at a fixed, quiet hour is enough —
+       unlike cold-tier's own day-granularity move, which still polls every 6
+       hours to catch up quickly after a restart. 03:20 local is chosen to
+       fall inside cold-tier's own 21600s (6-hour) cadence without being one
+       of its likely run times if that job loaded at a round hour, and well
+       clear of deploy-watch's 300s poll; a `BEGIN IMMEDIATE` collision with
+       either is in any case only ever a retried `SQLITE_BUSY`
+       (`discard_sweep._execute_retrying_busy`), never a correctness problem.
+       No KeepAlive — a run that exits (0 or 1) is expected to exit. -->
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>3</integer>
+    <key>Minute</key>
+    <integer>20</integer>
+  </dict>
+  <!-- ~/.library is the Library's own external state area, never the
+       deploy area, which an atomic install swap replaces wholesale and
+       would destroy a log living inside it. -->
+  <key>StandardOutPath</key>
+  <string>@@LIBRARY_HOME@@/.library/discard-sweep.log</string>
+  <key>StandardErrorPath</key>
+  <string>@@LIBRARY_HOME@@/.library/discard-sweep.log</string>
+</dict>
+</plist>

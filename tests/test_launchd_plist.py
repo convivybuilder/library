@@ -51,10 +51,13 @@ CLAIM = re.compile(r'THE DEPLOYED VALUE OF ([A-Z_][A-Z0-9_]*) IS "([^"]*)"')
 
 @pytest.fixture(scope="module")
 def rendered_text():
+    # 60s, not 10s: see test_cert_expiry_check_plist.py's own _rendered for
+    # why — this exact call, on the exact same contention, is what timed out
+    # in CI run 42414818914.
     result = subprocess.run(
         [str(INSTALLER), "--internal-render-plist", str(PLIST)],
         env={**os.environ, "HOME": FIXED_HOME},
-        capture_output=True, text=True, timeout=10, check=True)
+        capture_output=True, text=True, timeout=60, check=True)
     return result.stdout
 
 

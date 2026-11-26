@@ -23,7 +23,8 @@ import store
 
 ACTOR = "test, 2026-10-26"
 REGISTRAR = "registrar-token"
-HARROW = {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"]}
+HARROW = {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"],
+          "entity": "default"}
 
 
 def test_the_role_holds_exactly_one_capability():
@@ -68,6 +69,10 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "DB_PATH", db)
     monkeypatch.setattr(identity, "TOKENS", tokens)
     monkeypatch.setattr(store, "WRITES_ENABLED", True)
+    # No file here is a single-entity install, so `HARROW`'s `entity:
+    # "default"` is always listed, deterministically.
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD",
+                        tmp_path / "no-install-record.json")
     project_registry.replace({"oldmill": {"repos": ["oldmill-app"]}}, actor=ACTOR)
     return TestClient(libapp.app)
 

@@ -8,7 +8,9 @@ either — the same shape `tests/test_bootstrap_library.py` builds for
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import sqlite3
 import stat
@@ -21,7 +23,9 @@ from fastapi.testclient import TestClient
 
 import app as libapp
 import identity
+import lease
 import mint_credential
+import project_registry
 import projects
 import protocol
 import store
@@ -218,6 +222,42 @@ def test_a_registrar_is_refused_anything_wider(fresh_files, capsys, extra):
     assert not identity.TOKENS.exists()
 
 
+def test_a_reader_resolves_to_its_four_capabilities_alone(fresh_files, capsys):
+    """library epic E46: the whole point of `--kind reader` is a credential
+    that reads three vaults and writes nothing."""
+    rc, out, _ = _run(capsys, "--file", "agents", "--name", "a-reader",
+                      "--kind", "reader")
+    assert rc == 0
+    ident = identity.resolve(f"Bearer {out.strip()}")
+    assert ident is not None
+    assert ident.kind == "reader"
+    assert identity.resolve_capabilities(ident).caps == frozenset(
+        {"item.read", "course.read", "signal.read", "reference.read"})
+    assert not identity.authorized(ident, "item.create")
+
+
+def test_a_reader_is_refused_grants(fresh_files, capsys):
+    rc, out, err = _run(capsys, "--file", "agents", "--name", "a-reader",
+                        "--kind", "reader", "--grants", "signal.customer")
+    assert rc == 2
+    assert out == ""
+    assert "reader" in err
+    assert not identity.TOKENS.exists()
+
+
+def test_a_reader_may_still_be_bound_to_a_profile(fresh_files, capsys):
+    """Unlike `review_record_writer` and `registrar`, `reader` is not
+    refused `--profile` — a reader scopes like any other agents-file
+    credential."""
+    rc, out, _ = _run(capsys, "--file", "agents", "--name", "a-reader",
+                      "--kind", "reader", "--profile", "quillhouse/daytime")
+    assert rc == 0
+    ident = identity.resolve(f"Bearer {out.strip()}")
+    assert ident is not None
+    assert ident.kind == "reader"
+    assert ident.profile == "quillhouse/daytime"
+
+
 def test_minted_into_clients_resolves_as_approved_client(fresh_files, capsys):
     rc, out, _ = _run(capsys, "--file", "clients", "--name", "orient")
     assert rc == 0
@@ -261,6 +301,160 @@ def test_holds_reserved_for_the_agents_file_is_refused(fresh_files, capsys):
     assert rc == 2
     assert out == ""
     assert "--file clients" in err
+    assert not identity.TOKENS.exists()
+
+
+# --- --withholds on --file agents (CQ·210, ops-run-<slug>) -------------------
+#
+# The Library mints a per-crew `ops-run-<slug>` credential for every crew that
+# holds `ops-<slug>`: the agent role minus `item.claim` and `item.resolve`,
+# which an uncarded dispatched run presents instead of `ops-<slug>`. These
+# tests mint that shape of credential and prove it both through
+# `identity.resolve` and over the live HTTP surface.
+
+
+@pytest.fixture
+def item_client(tmp_path, monkeypatch, ledger_tables):
+    """A minimal item/lease schema and a live `TestClient`, so a
+    `--withholds` entry can be proven over `/items/{id}/claim` and
+    `/items/{id}/resolve`, not only through `identity.resolve`. Mirrors
+    `tests/test_lease_release.py`'s own `client` fixture."""
+    db = tmp_path / "control.db"
+    conn = sqlite3.connect(db)
+    conn.executescript("""
+        CREATE TABLE issue_items (
+            id TEXT PRIMARY KEY, product TEXT, title TEXT, body TEXT, refs TEXT,
+            severity TEXT, state TEXT, claimed_by TEXT, claimed_by_crew TEXT, claimed_at TEXT,
+            resolution TEXT, resolved_by TEXT, resolved_at TEXT, outcome_note TEXT,
+            once_key TEXT UNIQUE, created_by TEXT, created_at TEXT, run_id TEXT,
+            type TEXT, created_by_kind TEXT, needs TEXT, park_reason TEXT,
+            unpark_condition TEXT, parked_at TEXT, embedded_at TEXT,
+            parent_id TEXT, topics TEXT, maturity TEXT, specification TEXT,
+            definition_of_done TEXT, prerequisites TEXT,
+            model_choice TEXT, model_reason TEXT, model_set_by_client TEXT,
+            model_acting_human TEXT, model_set_at TEXT, found_during TEXT, item_key TEXT, short_description TEXT);
+        CREATE TABLE issue_item_key_counters (
+            scope_kind TEXT, scope_id TEXT, next_value INTEGER,
+            PRIMARY KEY (scope_kind, scope_id));
+        CREATE TABLE issue_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT, actor TEXT,
+            from_state TEXT, to_state TEXT, at TEXT, note TEXT);
+        CREATE TABLE issue_leases (
+            id TEXT PRIMARY KEY, root_id TEXT, taken_for TEXT, holder TEXT, holder_crew TEXT,
+            run_id TEXT, taken_at TEXT, heartbeat_at TEXT, released_at TEXT,
+            release_reason TEXT, released_by TEXT, note TEXT);
+        CREATE TABLE lease_refusals (
+            id TEXT PRIMARY KEY, at TEXT, requested_item_id TEXT, product TEXT,
+            requester TEXT, actor TEXT, blocking_lease_id TEXT,
+            blocking_root_id TEXT, blocking_holder TEXT, blocks_by TEXT, blocking_taken_for TEXT);
+        CREATE TABLE call_slips (
+            id TEXT PRIMARY KEY, item_id TEXT, product TEXT, claim_owner_label TEXT,
+            issued_at TEXT, expires_at TEXT, grant_json TEXT, crew TEXT,
+            entity TEXT);
+    """)
+    conn.execute(
+        "INSERT INTO issue_items (id, product, title, type, state, created_at) "
+        "VALUES ('item_a', 'fennick', 'A task', 'task', 'open', '2026-01-01T00:00:00Z')")
+    conn.commit()
+    conn.close()
+    ledger_tables(db)
+    monkeypatch.setattr(store, "DB_PATH", db)
+    monkeypatch.setattr(store, "WRITES_ENABLED", True)
+    monkeypatch.setattr(lease, "TUNABLES", tmp_path / "absent.json")
+    return TestClient(libapp.app)
+
+
+def _bearer(token):
+    return {"Authorization": f"Bearer {token}", protocol.HEADER: str(protocol.CURRENT)}
+
+
+def test_agents_withholds_narrows_the_role_and_keeps_the_rest(fresh_files, capsys):
+    """CQ·210: the per-crew `ops-run-<slug>` credential resolves as the agent
+    role minus `item.claim` and `item.resolve`, with the rest of the role
+    intact."""
+    rc, out, err = _run(capsys, "--file", "agents", "--name", "ops-run-shipwright",
+                        "--withholds", "item.claim,item.resolve")
+    assert rc == 0, err
+    token = out.strip()
+    loaded = identity._tokens()
+    assert loaded[token]["withholds"] == ["item.claim", "item.resolve"]
+
+    ident = identity.resolve(f"Bearer {token}")
+    assert ident is not None
+    assert ident.kind == "agent"
+    assert not identity.authorized(ident, "item.claim")
+    assert not identity.authorized(ident, "item.resolve")
+    # the rest of the agent role survives the withholding
+    assert identity.authorized(ident, "item.read")
+    assert identity.authorized(ident, "item.create")
+    assert identity.authorized(ident, "course.read")
+    assert identity.authorized(ident, "signal.create")
+
+
+def test_agents_withholds_item_claim_refuses_http_claim_and_release(
+        fresh_files, item_client, capsys):
+    """`/items/{id}/claim` and `/items/{id}/release` are both gated on
+    `item.claim`, so withholding it refuses both over the live HTTP surface —
+    `/release` included, which answers the PR body's question: withholding
+    `item.claim` denies releasing a lease, because `/release` checks no
+    capability but `item.claim`."""
+    rc, out, err = _run(capsys, "--file", "agents", "--name", "ops-run-shipwright",
+                        "--withholds", "item.claim,item.resolve")
+    assert rc == 0, err
+    token = out.strip()
+
+    r = item_client.post("/items/item_a/claim", json={"owner": "ops-run-shipwright"},
+                         headers=_bearer(token))
+    assert r.status_code == 403
+    assert "item.claim" in r.json()["error"]
+
+    r = item_client.post("/items/item_a/release", json={"owner": "ops-run-shipwright"},
+                         headers=_bearer(token))
+    assert r.status_code == 403
+    assert "item.claim" in r.json()["error"]
+
+
+def test_agents_withholds_item_resolve_refuses_http_resolve(
+        fresh_files, item_client, capsys):
+    """`/items/{id}/resolve` is gated on `item.resolve`, so withholding it
+    refuses over the live HTTP surface, independent of `item.claim`."""
+    rc, out, err = _run(capsys, "--file", "agents", "--name", "ops-run-shipwright",
+                        "--withholds", "item.claim,item.resolve")
+    assert rc == 0, err
+    token = out.strip()
+
+    r = item_client.post("/items/item_a/resolve",
+                         json={"owner": "ops-run-shipwright",
+                               "resolution": "fixed"},
+                         headers=_bearer(token))
+    assert r.status_code == 403
+    assert "item.resolve" in r.json()["error"]
+
+
+def test_agents_withholds_naming_an_unknown_capability_is_refused(
+        fresh_files, capsys):
+    """Unlike `--file clients` (see the test below naming the same capability
+    on that file), an agents-file entry is refused here, not written as a
+    no-op: `_entry_capabilities` only tolerates an unknown `withholds` name
+    for `kind == "approved_client"`."""
+    rc, out, err = _run(capsys, "--file", "agents", "--name", "ops-run-shipwright",
+                        "--withholds", "not-a-real-capability")
+    assert rc == 1
+    assert out == ""
+    assert "not-a-real-capability" in err
+    assert not identity.TOKENS.exists()
+
+
+def test_agents_withholds_naming_a_human_reserved_capability_is_refused(
+        fresh_files, capsys):
+    """`signal.ack` is human-reserved; an agents-file entry (`kind !=
+    "approved_client"`) may not name a human-reserved capability in
+    `withholds` any more than in `grants`."""
+    rc, out, err = _run(capsys, "--file", "agents", "--name", "ops-run-shipwright",
+                        "--withholds", "signal.ack")
+    assert rc == 1
+    assert out == ""
+    assert "signal.ack" in err
     assert not identity.TOKENS.exists()
 
 
@@ -388,6 +582,25 @@ def test_a_client_grant_identity_refuses_writes_nothing(
     assert not identity.CLIENT_TOKENS.exists()
 
 
+def test_grants_theme_write_reaches_a_client_entry_and_resolves(
+        fresh_files, capsys):
+    """How Deck's client credential gains `theme.write` (CQ·272,
+    platform/contracts/library-protocol §6.10): a grant-only capability on
+    no role, exactly as `signal.post_draft` is above."""
+    rc, out, _ = _run(capsys, "--file", "clients", "--name", "deck",
+                      "--grants", "theme.write")
+    assert rc == 0
+    assert _authorized(out.strip(), "theme.write")
+
+
+def test_grants_theme_write_reaches_an_agent_entry_and_resolves(
+        fresh_files, capsys):
+    rc, out, err = _run(capsys, "--file", "agents", "--name", "deck-agent",
+                        "--kind", "agent", "--grants", "theme.write")
+    assert rc == 0, err
+    assert _authorized(out.strip(), "theme.write")
+
+
 def test_a_client_grant_cannot_win_back_what_holds_reserved_excludes(
         fresh_files, capsys):
     """Why `--grants` on a client entry needs no narrower limit: a grant of a
@@ -459,7 +672,27 @@ def test_profile_for_the_clients_file_is_refused(fresh_files, capsys):
 # --- --crew: --file agents only (CQ·10, the operator's ruling of 2026-10-15) ----------
 
 
-def test_crew_is_written_and_resolves(fresh_files, capsys):
+def test_crew_is_written_and_resolves(fresh_files, monkeypatch, tmp_path, capsys):
+    # A crew-bound credential now needs a registry row to resolve at all
+    # (§2.7 rule 1) — unassigned (no `entity`), so this crew narrows
+    # exactly as before this change.
+    db = tmp_path / "control.db"
+    conn = sqlite3.connect(db)
+    conn.executescript("""
+        CREATE TABLE project_registry (
+            id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE,
+            entry TEXT NOT NULL, updated_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL);
+    """)
+    conn.execute(
+        "INSERT INTO project_registry (slug, entry, updated_at, updated_by) "
+        "VALUES (?,?,?,?)",
+        ("shipwright", json.dumps({"repos": []}),
+         "2026-11-09 00:00:00.000000", "t"))
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(store, "DB_PATH", db)
+
     rc, out, err = _run(capsys, "--file", "agents", "--name", "shipwright",
                         "--crew", "shipwright")
     assert rc == 0, err
@@ -982,11 +1215,11 @@ real_atomic_write = mint_credential._atomic_write
 out_path = {str(out)!r}
 out_dir = {str(out_dir)!r}
 
-def failing_atomic_write(path, data):
+def failing_atomic_write(path, data, **kw):
     if str(path) == out_path:
         os.chmod(out_dir, 0o500)  # PATH's directory: revoke write now
         raise OSError(28, "simulated disk full")
-    return real_atomic_write(path, data)
+    return real_atomic_write(path, data, **kw)
 
 mint_credential._atomic_write = failing_atomic_write
 rc = mint_credential.main(["--file", "agents", "--name", "orient",
@@ -1157,6 +1390,7 @@ def test_revoke_a_duplicated_name_is_refused_and_writes_nothing_and_names_neithe
     ["--crew", "shipwright"],
     ["--holds-reserved", "signal.ack"],
     ["--withholds", "item.create"],
+    ["--entity", "acme"],
 ])
 def test_revoke_rejects_every_mint_only_option_at_parse_time(
         fresh_files, capsys, extra):
@@ -1181,7 +1415,7 @@ def test_revoke_an_oserror_from_the_write_is_a_clean_refusal(
     token = out.strip()
     before = identity.TOKENS.read_bytes()
 
-    def failing_atomic_write(path, data):
+    def failing_atomic_write(path, data, **kw):
         raise OSError(28, "simulated disk full")
 
     monkeypatch.setattr(mint_credential, "_atomic_write", failing_atomic_write)
@@ -1410,3 +1644,310 @@ def test_the_printed_target_path_on_revoke_equals_the_file_actually_written(
     rc, out, err = _run(capsys, "--file", "agents", "--revoke", "--name", "orient")
     assert rc == 0
     assert f"target file: {identity.TOKENS}" in err
+
+
+# --- --entity (CQ·264, library-protocol §2.7) --------------------------------
+
+
+@pytest.fixture
+def install_entities(tmp_path, monkeypatch):
+    """The install's own entity list, pinned to `["acme", "beta"]` rather
+    than whatever `/opt/builder/install.json` holds on the machine running
+    this test."""
+    record = tmp_path / "install.json"
+    record.write_text(json.dumps({"entities": ["acme", "beta"]}))
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD", record)
+
+
+@pytest.mark.parametrize("file", ["agents", "clients"])
+def test_entity_is_written_and_resolves(fresh_files, install_entities, capsys,
+                                        file):
+    rc, out, err = _run(capsys, "--file", file, "--name", "orient",
+                        "--entity", "acme")
+    assert rc == 0, err
+    token = out.strip()
+    loaded = (identity._tokens() if file == "agents"
+             else identity._client_tokens())
+    assert loaded[token]["entity"] == "acme"
+
+    ident = identity.resolve(f"Bearer {token}")
+    assert ident is not None
+    assert ident.entity == "acme"
+
+
+def test_no_entity_writes_no_entity_key(fresh_files, install_entities, capsys):
+    rc, out, _ = _run(capsys, "--file", "agents", "--name", "orient")
+    assert rc == 0
+    token = out.strip()
+    assert "entity" not in identity._tokens()[token]
+
+
+def test_an_unlisted_entity_is_refused_and_writes_nothing(
+        fresh_files, install_entities, capsys):
+    rc, out, err = _run(capsys, "--file", "agents", "--name", "orient",
+                        "--entity", "nope")
+    assert rc == 1
+    assert out == ""
+    assert "entity" in err
+    assert not identity.TOKENS.exists()
+
+
+def test_entity_and_crew_together_is_refused_and_writes_nothing(
+        fresh_files, install_entities, capsys):
+    rc, out, err = _run(capsys, "--file", "agents", "--name", "orient",
+                        "--entity", "acme", "--crew", "oldmill")
+    assert rc == 2
+    assert out == ""
+    assert "--entity and --crew" in err
+    assert not identity.TOKENS.exists()
+
+
+# --- --all-entities (CQ·267, library-protocol §2.7) --------------------------
+
+
+def test_all_entities_is_written_and_resolves_with_no_registry_row(
+        fresh_files, monkeypatch, tmp_path, capsys):
+    """No `project_registry` row for this crew exists — not even a vault at
+    `store.DB_PATH` — which a plain `--crew` credential would be refused
+    over (§2.7 rule 1). `--all-entities` never reads the registry at all."""
+    monkeypatch.setattr(store, "DB_PATH", tmp_path / "no-such-vault.db")
+
+    rc, out, err = _run(capsys, "--file", "agents", "--name", "spanning",
+                        "--crew", "spanning-crew", "--all-entities")
+    assert rc == 0, err
+    token = out.strip()
+    loaded = identity._tokens()
+    assert loaded[token]["all_entities"] is True
+    assert loaded[token]["crew"] == "spanning-crew"
+
+    ident = identity.resolve(f"Bearer {token}")
+    assert ident is not None
+    assert ident.crew == "spanning-crew"
+    assert ident.entity is None
+    assert ident.products == frozenset({"*"})
+
+
+def test_no_all_entities_writes_no_all_entities_key(fresh_files, capsys):
+    rc, out, _ = _run(capsys, "--file", "agents", "--name", "orient")
+    assert rc == 0
+    token = out.strip()
+    assert "all_entities" not in identity._tokens()[token]
+
+
+def test_all_entities_without_crew_is_refused_and_writes_nothing(
+        fresh_files, capsys):
+    rc, out, err = _run(capsys, "--file", "agents", "--name", "orient",
+                        "--all-entities")
+    assert rc == 2
+    assert out == ""
+    assert "--all-entities requires --crew" in err
+    assert not identity.TOKENS.exists()
+
+
+def test_all_entities_and_entity_together_is_refused_and_writes_nothing(
+        fresh_files, install_entities, capsys):
+    rc, out, err = _run(capsys, "--file", "agents", "--name", "orient",
+                        "--all-entities", "--entity", "acme")
+    assert rc == 2
+    assert out == ""
+    assert "--all-entities and --entity" in err
+    assert not identity.TOKENS.exists()
+
+
+def test_all_entities_for_the_clients_file_is_refused(fresh_files, capsys):
+    rc, out, err = _run(capsys, "--file", "clients", "--name", "orient",
+                        "--crew", "spanning-crew", "--all-entities")
+    assert rc == 2
+    assert out == ""
+    assert "--file agents" in err
+
+
+# --- --hashed and --kind scope_operator (platform/decisions/0107) ----------
+
+
+def test_hashed_without_out_is_refused_and_writes_nothing(fresh_files, capsys):
+    rc, out, err = _run(capsys, "--file", "agents", "--name", "scoper",
+                        "--hashed")
+    assert rc == 2
+    assert out == ""
+    assert "--hashed requires --out" in err
+    assert not identity.TOKENS.exists()
+
+
+def test_kind_scope_operator_without_hashed_is_refused_and_writes_nothing(
+        fresh_files, tmp_path, capsys):
+    out = tmp_path / "scope-token"
+    rc, out_text, err = _run(capsys, "--file", "agents", "--name", "scoper",
+                             "--kind", "scope_operator", "--out", str(out))
+    assert rc == 2
+    assert out_text == ""
+    assert "requires --hashed" in err
+    assert not out.exists()
+    assert not identity.TOKENS.exists()
+
+
+def test_revoke_is_incompatible_with_hashed(fresh_files, capsys):
+    rc, out, err = _run(capsys, "--file", "agents", "--revoke",
+                        "--name", "orient", "--hashed")
+    assert rc == 2
+    assert out == ""
+    assert "--hashed" in err
+    assert not identity.TOKENS.exists()
+
+
+def test_hashed_stores_the_entry_under_its_digest_not_the_token(
+        fresh_files, tmp_path, capsys):
+    out = tmp_path / "scope-token"
+    rc, out_text, err = _run(
+        capsys, "--file", "agents", "--name", "scoper",
+        "--kind", "scope_operator", "--hashed", "--out", str(out))
+    assert rc == 0, err
+    assert out_text == ""
+    token = out.read_text().rstrip("\n")
+    loaded = identity._tokens()
+    assert token not in loaded
+    expected_key = f"sha256:{hashlib.sha256(token.encode()).hexdigest()}"
+    assert expected_key in loaded
+    assert loaded[expected_key]["name"] == "scoper"
+
+
+def test_hashed_entry_authenticates_by_the_real_token_only(
+        fresh_files, tmp_path, capsys):
+    out = tmp_path / "scope-token"
+    rc, _, err = _run(
+        capsys, "--file", "agents", "--name", "scoper",
+        "--kind", "scope_operator", "--hashed", "--out", str(out))
+    assert rc == 0, err
+    token = out.read_text().rstrip("\n")
+
+    ident = identity.resolve(f"Bearer {token}")
+    assert ident is not None
+    assert ident.kind == "scope_operator"
+    assert identity.authorized(ident, "registry.scope")
+
+    # The stored digest key itself must not authenticate.
+    stored_key = next(iter(identity._tokens()))
+    assert identity.resolve(f"Bearer {stored_key}") is None
+
+
+def test_hashed_prints_no_plaintext_to_stdout_or_stderr(
+        fresh_files, tmp_path, capsys):
+    out = tmp_path / "scope-token"
+    rc, out_text, err = _run(
+        capsys, "--file", "agents", "--name", "scoper",
+        "--kind", "scope_operator", "--hashed", "--out", str(out))
+    assert rc == 0, err
+    token = out.read_text().rstrip("\n")
+    assert token not in out_text
+    assert token not in err
+
+
+def test_a_scope_operator_resolves_to_registry_scope_alone(
+        fresh_files, tmp_path, capsys):
+    out = tmp_path / "scope-token"
+    rc, _, err = _run(
+        capsys, "--file", "agents", "--name", "scoper",
+        "--kind", "scope_operator", "--hashed", "--out", str(out))
+    assert rc == 0, err
+    token = out.read_text().rstrip("\n")
+    ident = identity.resolve(f"Bearer {token}")
+    assert ident is not None
+    assert identity.resolve_capabilities(ident).caps == frozenset(
+        {"registry.scope"})
+    assert not identity.authorized(ident, "registry.write")
+    assert not identity.authorized(ident, "registry.read")
+
+
+@pytest.mark.parametrize("extra", [
+    ("--grants", "registry.write"),
+    ("--profile", "quillhouse/daytime"),
+    ("--crew", "quillhouse"),
+])
+def test_a_scope_operator_is_refused_anything_wider(
+        fresh_files, tmp_path, capsys, extra):
+    out = tmp_path / "scope-token"
+    rc, out_text, err = _run(
+        capsys, "--file", "agents", "--name", "scoper",
+        "--kind", "scope_operator", "--hashed", "--out", str(out), *extra)
+    assert rc == 2
+    assert out_text == ""
+    assert "scope_operator" in err
+    assert not out.exists()
+    assert not identity.TOKENS.exists()
+    assert not identity.CLIENT_TOKENS.exists()
+
+
+# A token store replaced by a mint keeps its owner and group. The
+# scope_operator credential is minted as root, and the running Library
+# re-reads its store on every request as the account that owns it, so a
+# root-owned store would answer 401 to every credential. Root is faked here:
+# geteuid/getegid report 0, and fchown records its arguments instead of
+# changing anything, so the test runs unprivileged.
+
+def _fake_root(monkeypatch):
+    calls = []
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "getegid", lambda: 0)
+    monkeypatch.setattr(os, "fchown", lambda fd, uid, gid: calls.append((uid, gid)))
+    return calls
+
+
+def test_a_root_mint_keeps_the_replaced_stores_owner_and_not_the_outs(
+        fresh_files, tmp_path, monkeypatch, capsys):
+    identity.TOKENS.parent.mkdir(parents=True, exist_ok=True)
+    identity.TOKENS.write_text("{}")
+    os.chmod(identity.TOKENS, 0o600)
+    st = identity.TOKENS.stat()
+    calls = _fake_root(monkeypatch)
+    out = tmp_path / "scope-token"
+    rc, _, err = _run(capsys, "--file", "agents", "--name", "scoper",
+                      "--kind", "scope_operator", "--hashed", "--out", str(out))
+    assert rc == 0, err
+    # One fchown, for the store, to the replaced file's owner and group.
+    # `--out` is never re-owned: its plaintext belongs to whoever minted it.
+    assert calls == [(st.st_uid, st.st_gid)]
+    assert stat.S_IMODE(identity.TOKENS.stat().st_mode) == 0o600
+    assert len(json.loads(identity.TOKENS.read_text())) == 1
+
+
+def test_a_root_mint_into_a_new_store_sets_no_owner(
+        fresh_files, tmp_path, monkeypatch, capsys):
+    assert not identity.TOKENS.exists()
+    calls = _fake_root(monkeypatch)
+    out = tmp_path / "scope-token"
+    rc, _, err = _run(capsys, "--file", "agents", "--name", "scoper",
+                      "--kind", "scope_operator", "--hashed", "--out", str(out))
+    assert rc == 0, err
+    assert calls == []
+
+
+def test_a_store_owner_the_minter_cannot_set_refuses_and_leaves_the_store(
+        fresh_files, tmp_path, monkeypatch, capsys):
+    identity.TOKENS.parent.mkdir(parents=True, exist_ok=True)
+    identity.TOKENS.write_text(json.dumps({"keep-me": {"name": "orient"}}))
+    os.chmod(identity.TOKENS, 0o600)
+    before = identity.TOKENS.read_bytes()
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "getegid", lambda: 0)
+
+    def refuse(fd, uid, gid):
+        raise PermissionError(1, "Operation not permitted")
+    monkeypatch.setattr(os, "fchown", refuse)
+    rc, _, _ = _run(capsys, "--file", "agents", "--name", "scoper",
+                    "--kind", "scope_operator", "--hashed",
+                    "--out", str(tmp_path / "scope-token"))
+    assert rc != 0
+    assert identity.TOKENS.read_bytes() == before
+    assert not [p for p in identity.TOKENS.parent.iterdir()
+                if p.name.startswith(f".{identity.TOKENS.name}.")]
+
+
+def test_a_root_revoke_keeps_the_stores_owner(fresh_files, monkeypatch, capsys):
+    identity.TOKENS.parent.mkdir(parents=True, exist_ok=True)
+    identity.TOKENS.write_text(json.dumps({"tok": {"name": "orient"}}))
+    os.chmod(identity.TOKENS, 0o600)
+    st = identity.TOKENS.stat()
+    calls = _fake_root(monkeypatch)
+    rc, _, err = _run(capsys, "--file", "agents", "--revoke", "--name", "orient")
+    assert rc == 0, err
+    assert calls == [(st.st_uid, st.st_gid)]

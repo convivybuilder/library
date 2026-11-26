@@ -160,6 +160,67 @@ def test_load_refuses_while_writes_are_disabled(db, tmp_path, monkeypatch):
     assert _rows(db) == []
 
 
+# --- entity (CQ·261, §6.8's entity paragraph) ---------------------------------
+
+
+def test_load_accepts_a_crew_naming_no_entity(db, tmp_path):
+    path = _write(tmp_path, {"oldmill": {"repos": []}})
+    rc = load_project_registry.main([str(path), "--actor", ACTOR])
+    assert rc == 0
+    assert "entity" not in json.loads(_rows(db)[0]["entry"])
+
+
+def test_load_accepts_a_crew_naming_a_listed_entity(db, tmp_path, monkeypatch):
+    record = tmp_path / "install.json"
+    record.write_text(json.dumps({"entities": ["acme"]}))
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD", record)
+    path = _write(tmp_path, {"oldmill": {"repos": [], "entity": "acme"}})
+    rc = load_project_registry.main([str(path), "--actor", ACTOR])
+    assert rc == 0
+    assert json.loads(_rows(db)[0]["entry"])["entity"] == "acme"
+
+
+def test_load_refuses_a_crew_naming_an_unlisted_entity_and_writes_nothing(
+        db, tmp_path, monkeypatch):
+    record = tmp_path / "install.json"
+    record.write_text(json.dumps({"entities": ["acme"]}))
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD", record)
+    path = _write(tmp_path, {"oldmill": {"repos": [], "entity": "beta"}})
+    with pytest.raises(SystemExit, match="oldmill") as e:
+        load_project_registry.main([str(path), "--actor", ACTOR])
+    assert isinstance(e.value.code, str)
+    assert _rows(db) == []
+
+
+def test_load_refuses_503_equivalent_when_the_install_record_is_unavailable(
+        db, tmp_path, monkeypatch):
+    """The loader is not an HTTP route, so there is no 503 to answer — it
+    exits 1 and writes nothing, the same bucket every other unusable-input
+    refusal here uses."""
+    record = tmp_path / "install.json"
+    record.write_text("not json")
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD", record)
+    path = _write(tmp_path, {"oldmill": {"repos": [], "entity": "acme"}})
+    with pytest.raises(SystemExit) as e:
+        load_project_registry.main([str(path), "--actor", ACTOR])
+    assert isinstance(e.value.code, str)
+    assert _rows(db) == []
+
+
+def test_load_of_a_file_naming_no_entity_succeeds_with_a_malformed_install_record(
+        db, tmp_path, monkeypatch):
+    """A file naming no `entity` anywhere has no reason to read the
+    install's list, so it loads even while that file cannot be read at
+    all."""
+    record = tmp_path / "install.json"
+    record.write_text("not json")
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD", record)
+    path = _write(tmp_path, {"oldmill": {"repos": []}})
+    rc = load_project_registry.main([str(path), "--actor", ACTOR])
+    assert rc == 0
+    assert "entity" not in json.loads(_rows(db)[0]["entry"])
+
+
 def test_load_round_trips_through_registry_document(db, tmp_path):
     document = {"oldmill": {"repos": ["oldmill-app"], "private": True},
                "_scopes": {"platform": {}}}

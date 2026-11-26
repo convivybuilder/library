@@ -1,0 +1,123 @@
+# Every file below has at least one test that runs this repo's own code in a
+# child process: a migration applied via `python -m alembic`, a script run as
+# `[sys.executable, "..."]` or `subprocess.run(["bin/...", ...])`, or a shell
+# script like serve.sh or bin/library-install. coverage.py does not follow a
+# child process, so pytest-testmon's dependency data for a test here never
+# names the file the test actually exercises there.
+#
+# A file is force-excluded from pytest-testmon's own selected-tests step in
+# ci.yml regardless of what changed (so a file here is never collected, and
+# so run, twice) — testmon's recorded coverage of it is never consulted at
+# all. So ci.yml's pull_request job instead runs a file here when the PR's
+# diff touches the test's own file, this repo's transitive closure of its
+# Python imports, or one of ITS OWN paths on the second field below, and
+# scripts/select_subprocess_untraced.py is what reads this file and walks
+# that closure to decide. The import closure is computed at selection time by
+# an AST walk, so a module this test imports (and anything that module itself
+# imports, and so on) no longer has to be named here by hand — only what the
+# walk cannot see.
+#
+# The second field is therefore only for a non-Python, out-of-process
+# dependency: a migration test's `alembic/**`, a plist test's
+# `bin/install-library` and `launchd/**`, a shell guard's `serve.sh`, or a
+# script with no `.py` suffix loaded by path rather than imported
+# (`bin/library-install`, `bin/library-deploy-watch`). Write `(python-only)`
+# once you've confirmed a file has no such dependency, so a blank second
+# field always means "nobody has mapped this yet," never "confirmed none."
+#
+# One line per file: the bare filename (no `tests/` prefix), a tab, then its
+# non-Python paths as a comma-separated list of globs relative to the repo
+# root (no spaces around the commas), or `(python-only)`. A file with no
+# second field at all always runs — leave it this way when you can't map its
+# non-Python dependencies with confidence; a wrong "always runs" costs CI
+# minutes, a wrong mapping costs a regression nobody notices. The same is
+# true of an import the walk can't follow statically (importlib with a
+# computed name or path, __import__, a sys.path edit): the selector always
+# runs that file and says why, rather than guessing.
+#
+# ALWAYS_RUN_EVERYTHING — a change testmon's own coverage can't see either
+# (a dependency, a lock, pytest.ini, this file, tests/conftest.py) — lives
+# once, in scripts/select_subprocess_untraced.py, which ci.yml also calls
+# (--check-always-run-everything) for its own equivalent fallback.
+#
+# Adding a subprocess.run/Popen/check_output/os.system call, or a script
+# loaded by path rather than imported, to a test that doesn't already have
+# one? Add that test's file here, with its non-Python paths (or
+# `(python-only)` if it turns out to have none), in the same change —
+# otherwise ci.yml may stop re-running it once the code it execs changes,
+# and nothing will say why a regression there went uncaught.
+#
+# Blank lines and `#` comments are ignored.
+test_agent_roster_reload.py	alembic/**
+test_alembic_baseline.py	alembic/**
+test_archives_cold_tier_reads.py	alembic/**
+test_black_box_registrations_migration.py	alembic/**
+test_black_box_vault_absence.py	alembic/**
+test_bootstrap_library.py	alembic/**
+test_bootstrap_migration.py	alembic/**
+test_bundle_tokens_migration.py	alembic/**
+test_bundles.py	alembic/**
+test_cert_expiry_check_plist.py	bin/install-library,launchd/**
+test_cold_tier_plist.py	bin/install-library,launchd/**
+test_corrections_backfill_migration.py	alembic/**
+test_corrections_queues_migration.py	alembic/**
+test_course_position.py	alembic/**
+test_credential_bindings_migration.py	alembic/**
+test_depository_catalogue_parity.py	alembic/**
+test_depository_migration.py	alembic/**
+test_deploy_watch_plist.py	bin/install-library,launchd/**
+test_discard_sweep.py	alembic/**
+test_epic_progress.py	alembic/**
+test_epic_relations_migration.py	alembic/**
+test_epic_relations.py	alembic/**
+test_found_during_migration.py	alembic/**
+test_init_cold.py	alembic/**
+test_init_vectors.py	(python-only)
+test_install_library.py	bin/install-library,launchd/**
+test_item_key_migration.py	alembic/**
+test_item_model_migration.py	alembic/**
+test_item_pr_fields.py	alembic/**
+test_launchd_plist.py	bin/install-library,launchd/**
+test_ledger_fold_migration.py	alembic/**
+test_ledger_history_correction.py	alembic/**
+test_ledger_routes.py	alembic/**
+test_ledger_store.py	alembic/**
+test_library_deploy_watch.py	bin/library-deploy-watch
+test_library_install.py	bin/library-install
+test_lock_requirements.py	bin/lock-requirements
+test_log_stamp.py	(python-only)
+test_machine_certificates_migration.py	alembic/**
+test_merge_admission_carry.py	alembic/**
+test_merge_admission_evaluator.py	alembic/**
+test_merge_admission_settings_migration.py	alembic/**
+test_mint_credential.py	(python-only)
+test_move_product.py	alembic/**
+test_people_migration.py	alembic/**
+test_person_create_write.py	alembic/**
+test_person_product_changes_migration.py	alembic/**
+test_person_projects_default.py	alembic/**
+test_person_projects_survive_restart_and_upgrade.py	alembic/**
+test_person_projects_write.py	alembic/**
+test_person_signin_email_migration.py	alembic/**
+test_person_signin_email_write.py	alembic/**
+test_profile_reload.py	alembic/**
+test_project_registry_edits_migration.py	alembic/**
+test_project_registry_migration.py	alembic/**
+test_refusal_taken_for_migration.py	alembic/**
+test_registry_freshness_throttle.py	alembic/**
+test_review_record_reads.py	alembic/**
+test_review_record_routes.py	alembic/**
+test_review_record_writer_role.py	alembic/**
+test_review_records_migration.py	alembic/**
+test_review_records_store.py	alembic/**
+test_roster_agents_source_doc_migration.py	alembic/**
+test_roster_and_profiles_migration.py	alembic/**
+test_search.py	alembic/**
+test_serve_guard.py	serve.sh
+test_short_description_migration.py	alembic/**
+test_signals_github_basename_migration.py	alembic/**
+test_signing_certificates_migration.py	alembic/**
+test_source_url_migration.py	alembic/**
+test_storage_report.py	alembic/**
+test_store_files.py	alembic/**
+test_test_result_commit_index_migration.py	alembic/**

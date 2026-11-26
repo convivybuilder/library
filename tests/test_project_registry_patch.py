@@ -125,11 +125,89 @@ def test_patch_refuses_a_field_outside_the_declared_set(loaded_db):
         project_registry.patch_crew(ORCHESTRATOR, "oldmill", {"made_up_field": 1})
 
 
+def test_patch_refuses_a_body_naming_reference_scope(loaded_db):
+    """platform/decisions/0107: `reference_scope` is never a registry-row
+    field, set only through `PUT`/`DELETE /registry/crews/{slug}/
+    reference_scope` — refused here the same way any other field this
+    route does not accept is, not by a dedicated check."""
+    with pytest.raises(project_registry.RegistrationRefused,
+                       match="reference_scope"):
+        project_registry.patch_crew(
+            ORCHESTRATOR, "oldmill", {"reference_scope": {"all": True}})
+
+
 @pytest.mark.parametrize("field", sorted(project_registry.ALWAYS_CARRIED_FIELDS))
 def test_patch_refuses_null_on_an_always_carried_field(loaded_db, field):
     with pytest.raises(project_registry.RegistrationRefused, match=field):
         project_registry.patch_crew(ORCHESTRATOR, "oldmill", {field: None})
     assert _document(loaded_db)["oldmill"].get(field) is not None
+
+
+# --- entity (CQ·261, §6.8's entity paragraph) ---------------------------------
+
+
+def test_patch_sets_a_listed_entity(loaded_db, monkeypatch, tmp_path):
+    record = tmp_path / "install.json"
+    record.write_text('{"entities": ["acme"]}')
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD", record)
+    row = project_registry.patch_crew(
+        ORCHESTRATOR, "oldmill", {"entity": "acme"})
+    assert row["changed"] == ["entity"]
+    assert _document(loaded_db)["oldmill"]["entity"] == "acme"
+
+
+def test_patch_refuses_an_unlisted_entity(loaded_db, monkeypatch, tmp_path):
+    record = tmp_path / "install.json"
+    record.write_text('{"entities": ["acme"]}')
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD", record)
+    with pytest.raises(project_registry.RegistrationRefused, match="entity"):
+        project_registry.patch_crew(ORCHESTRATOR, "oldmill", {"entity": "beta"})
+    assert "entity" not in _document(loaded_db)["oldmill"]
+
+
+def test_patch_refuses_null_on_entity(loaded_db, monkeypatch, tmp_path):
+    record = tmp_path / "install.json"
+    record.write_text('{"entities": ["acme"]}')
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD", record)
+    project_registry.patch_crew(ORCHESTRATOR, "oldmill", {"entity": "acme"})
+    with pytest.raises(project_registry.RegistrationRefused, match="entity"):
+        project_registry.patch_crew(ORCHESTRATOR, "oldmill", {"entity": None})
+    assert _document(loaded_db)["oldmill"]["entity"] == "acme"
+
+
+def test_patch_refuses_null_on_entity_even_when_unassigned(loaded_db):
+    """§6.8: a body may not set `entity` to null, whether or not the crew
+    is already assigned one."""
+    with pytest.raises(project_registry.RegistrationRefused, match="entity"):
+        project_registry.patch_crew(ORCHESTRATOR, "oldmill", {"entity": None})
+    assert "entity" not in _document(loaded_db)["oldmill"]
+
+
+def test_patch_raises_when_install_entities_is_unavailable(
+        loaded_db, monkeypatch, tmp_path):
+    record = tmp_path / "install.json"
+    record.write_text("not json")
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD", record)
+    with pytest.raises(project_registry.InstallEntitiesUnavailable):
+        project_registry.patch_crew(ORCHESTRATOR, "oldmill", {"entity": "acme"})
+    assert "entity" not in _document(loaded_db)["oldmill"]
+
+
+def test_patch_of_an_unrelated_field_succeeds_with_a_malformed_install_record(
+        loaded_db, monkeypatch, tmp_path):
+    """Once `oldmill` already carries a non-null `entity`, a patch naming a
+    different field must not re-read or re-judge it against the install's
+    list — so it succeeds even while that file cannot be read at all."""
+    record = tmp_path / "install.json"
+    record.write_text('{"entities": ["acme"]}')
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD", record)
+    project_registry.patch_crew(ORCHESTRATOR, "oldmill", {"entity": "acme"})
+    record.write_text("not json")
+    row = project_registry.patch_crew(
+        ORCHESTRATOR, "oldmill", {"display": "New Name"})
+    assert row["changed"] == ["display"]
+    assert _document(loaded_db)["oldmill"]["display"] == "New Name"
+    assert _document(loaded_db)["oldmill"]["entity"] == "acme"
 
 
 def test_patch_refuses_a_value_failing_its_shape(loaded_db):

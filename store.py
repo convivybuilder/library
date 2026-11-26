@@ -32,6 +32,7 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
+import depository
 import projects
 
 # WRITES ARE OFF UNLESS SAID OTHERWISE, and this is the same reasoning that makes
@@ -797,6 +798,208 @@ def merge_admission_boot_state() -> tuple[dict, str]:
     return health, line
 
 
+# --- Deck themes: each project's colour, and the palette behind it
+# (CQ·272, platform/contracts/library-protocol §6.10) --------------------
+#
+# `deck_theme_palette` is a single row (`693daa8fae8f`'s `id = 1` check),
+# replaced in place by every `PUT /themes/palette`; `deck_project_themes`
+# is one row per project slug, replaced in place by every `PUT
+# /projects/{slug}/theme`. Neither table is append-only — unlike
+# `merge_admission_settings` above, nothing in §6.10 reads how either
+# value changed over time, only what it is now.
+
+
+def deck_theme_palette() -> sqlite3.Row | None:
+    """The one row in `deck_theme_palette`, or `None` before Deck has ever
+    written one — `GET /themes/palette` answers every field `null` in that
+    case."""
+    conn = connect()
+    try:
+        return conn.execute(
+            "SELECT * FROM deck_theme_palette WHERE id = 1").fetchone()
+    finally:
+        conn.close()
+
+
+def set_deck_theme_palette(*, actor: str, catalog: str, themes: dict,
+                           digest: str) -> dict:
+    """Replace the whole palette and return the stored row. `themes` is
+    stored as its own JSON document; `digest` is the caller's own
+    SHA-256 of it (`app.py` computes it with the formula §6.10 fixes),
+    never recomputed here."""
+    conn = connect_rw()
+    try:
+        now_iso = _dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None).isoformat(" ")
+        conn.execute(
+            "INSERT INTO deck_theme_palette "
+            "(id, catalog, themes, digest, updated_at, updated_by) "
+            "VALUES (1, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (id) DO UPDATE SET "
+            "  catalog = excluded.catalog, "
+            "  themes = excluded.themes, "
+            "  digest = excluded.digest, "
+            "  updated_at = excluded.updated_at, "
+            "  updated_by = excluded.updated_by",
+            (catalog, json.dumps(themes), digest, now_iso, actor))
+        conn.commit()
+        row = conn.execute(
+            "SELECT * FROM deck_theme_palette WHERE id = 1").fetchone()
+        return dict(row)
+    finally:
+        conn.close()
+
+
+def deck_project_themes() -> list[sqlite3.Row]:
+    """Every row in `deck_project_themes`, ordered by slug — `GET
+    /themes/projects` keys its response off `slug` itself, which this
+    does not carry a separate index on."""
+    conn = connect()
+    try:
+        return conn.execute(
+            "SELECT * FROM deck_project_themes ORDER BY slug").fetchall()
+    finally:
+        conn.close()
+
+
+def set_deck_project_theme(*, actor: str, slug: str, theme: str,
+                           source: str) -> dict:
+    """Replace `slug`'s theme row and return it stored."""
+    conn = connect_rw()
+    try:
+        now_iso = _dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None).isoformat(" ")
+        conn.execute(
+            "INSERT INTO deck_project_themes "
+            "(slug, theme, source, updated_at, updated_by) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT (slug) DO UPDATE SET "
+            "  theme = excluded.theme, "
+            "  source = excluded.source, "
+            "  updated_at = excluded.updated_at, "
+            "  updated_by = excluded.updated_by",
+            (slug, theme, source, now_iso, actor))
+        conn.commit()
+        row = conn.execute(
+            "SELECT * FROM deck_project_themes WHERE slug = ?",
+            (slug,)).fetchone()
+        return dict(row)
+    finally:
+        conn.close()
+
+
+# --- crew read scopes: the operator's per-crew /reference/* scope
+# (platform/decisions/0107, library's read-scope slice 1, CQ·282) ----------
+#
+# `crew_reference_scopes` is state to read and overwrite — one row per crew
+# slug, upserted in place by `PUT /registry/crews/{slug}/reference_scope`,
+# deleted by `DELETE` of the same path. `crew_reference_scope_history` is
+# the append-only trail beside it, the `tool_policy`/`tool_policy_events`
+# shape `c68fdb59edfc` set. Enforcement on `/reference/*` is not this
+# slice's: nothing here is read by any route but `GET /registry` and the
+# two write routes themselves.
+
+
+def crew_reference_scope(slug: str) -> sqlite3.Row | None:
+    """The stored scope row for `slug`, or `None` when none is set."""
+    conn = connect()
+    try:
+        return conn.execute(
+            "SELECT * FROM crew_reference_scopes WHERE slug = ?",
+            (slug,)).fetchone()
+    finally:
+        conn.close()
+
+
+def crew_reference_scopes_by_slug() -> dict[str, dict]:
+    """Every crew's stored scope, keyed by slug — `GET /registry` joins
+    this onto each crew entry at negotiated minor 1.2 and above."""
+    conn = connect()
+    try:
+        rows = conn.execute(
+            "SELECT slug, scope FROM crew_reference_scopes").fetchall()
+    finally:
+        conn.close()
+    return {r["slug"]: json.loads(r["scope"]) for r in rows}
+
+
+def set_crew_reference_scope(*, actor: str, slug: str, scope: dict) -> dict:
+    """Set `slug`'s reference scope to `scope`, writing one history row in
+    the same transaction. Returns `{"reference_scope", "previous",
+    "changed", "set_by", "set_at"}`.
+
+    **A no-op when `scope` already equals what is stored**: nothing is
+    written, no history row included, and `set_by`/`set_at` come back as
+    the stored row's own — the value already there, unchanged, rather than
+    this call's actor and time. `scope` is the caller's job to have already
+    canonicalised (sorted, deduplicated `projects`), since this compares it
+    by plain equality against the stored, already-canonical value."""
+    conn = connect_rw()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM crew_reference_scopes WHERE slug = ?",
+            (slug,)).fetchone()
+        previous = json.loads(row["scope"]) if row is not None else None
+        if previous == scope:
+            conn.rollback()
+            return {"reference_scope": previous, "previous": previous,
+                    "changed": False,
+                    "set_by": row["set_by"] if row is not None else None,
+                    "set_at": row["set_at"] if row is not None else None}
+        now_iso = _dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None).isoformat(" ")
+        conn.execute(
+            "INSERT INTO crew_reference_scopes (slug, scope, set_by, set_at) "
+            "VALUES (?, ?, ?, ?) "
+            "ON CONFLICT (slug) DO UPDATE SET "
+            "  scope = excluded.scope, "
+            "  set_by = excluded.set_by, "
+            "  set_at = excluded.set_at",
+            (slug, json.dumps(scope), actor, now_iso))
+        conn.execute(
+            "INSERT INTO crew_reference_scope_history "
+            "(slug, before, after, actor, at) VALUES (?, ?, ?, ?, ?)",
+            (slug, json.dumps(previous) if previous is not None else None,
+             json.dumps(scope), actor, now_iso))
+        conn.commit()
+        return {"reference_scope": scope, "previous": previous,
+                "changed": True, "set_by": actor, "set_at": now_iso}
+    finally:
+        conn.close()
+
+
+def clear_crew_reference_scope(*, actor: str, slug: str) -> dict:
+    """Clear `slug`'s stored reference scope, writing one history row in the
+    same transaction. Returns the same shape `set_crew_reference_scope`
+    does, with `reference_scope: None`, and `set_by`/`set_at` naming who
+    cleared it and when: the same actor and time the history row records,
+    so the caller's answer says who cleared the scope.
+
+    **A no-op when nothing is stored**: nothing is written, no history row,
+    and `set_by`/`set_at` come back `None` — there was never a value to
+    report either of them from."""
+    conn = connect_rw()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM crew_reference_scopes WHERE slug = ?",
+            (slug,)).fetchone()
+        if row is None:
+            conn.rollback()
+            return {"reference_scope": None, "previous": None,
+                    "changed": False, "set_by": None, "set_at": None}
+        previous = json.loads(row["scope"])
+        now_iso = _dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None).isoformat(" ")
+        conn.execute("DELETE FROM crew_reference_scopes WHERE slug = ?", (slug,))
+        conn.execute(
+            "INSERT INTO crew_reference_scope_history "
+            "(slug, before, after, actor, at) VALUES (?, ?, NULL, ?, ?)",
+            (slug, json.dumps(previous), actor, now_iso))
+        conn.commit()
+        return {"reference_scope": None, "previous": previous,
+                "changed": True, "set_by": actor, "set_at": now_iso}
+    finally:
+        conn.close()
+
+
 def cold_signal_by_id(signal_id: str) -> sqlite3.Row | None:
     """One signal row from the cold tier, or None, on its OWN read-only
     connection with `cold` attached `mode=ro` — never on a write handle.
@@ -819,6 +1022,176 @@ def cold_signal_by_id(signal_id: str) -> sqlite3.Row | None:
                             (signal_id,)).fetchone()
     finally:
         conn.close()
+
+
+# --- the Archives Depository's read side (archives-depository.md §3, slice 3) --
+
+
+class DepositoryUnavailable(RuntimeError):
+    """A signal's catalogue row names an archived row that exists, but its
+    volume could not be fetched: the Depository is not configured, the
+    device is unreachable, or the key or the fetched bytes failed to
+    verify. The caller already knows the row exists — the catalogue hit is
+    what led here — so this always becomes a 503, never a 404
+    (archives-depository.md §6 decision 2)."""
+
+
+# The `depository_state` key the device's own id is recorded under —
+# `depository.DeviceDir.reachable` compares a mounted marker's content
+# against this value. Nothing in this slice writes it; the mover
+# (`depository_tier.py`, slice 5) registers it on its first run, the same
+# way a test fixture standing in for that mover seeds it directly
+# (`test_archived_signal_lists.py`'s own precedent for `depository_catalogue`
+# rows). Until something has written it, a read here answers "unreachable"
+# rather than guessing — the same "missing reads as unconfigured or
+# unreachable, never a refusal to start" rule the three environment
+# variables below follow.
+DEPOSITORY_ID_STATE_KEY = "depository_id"
+
+
+def _depository_env() -> tuple[Path, Path, Path, int] | None:
+    """`(device_dir, key_file, cache_dir, cache_bytes)` from
+    `LIBRARY_DEPOSITORY_DIR`, `LIBRARY_DEPOSITORY_KEY_FILE` and
+    `LIBRARY_DEPOSITORY_CACHE_DIR`, or `None` when any of the three is
+    unset — "unconfigured" to every caller of this function, never a
+    refusal to start (archives-depository.md slice 3: "a missing variable
+    ... reads as unconfigured ... because the watcher installs this
+    commit before slice 0 may be done"). `LIBRARY_DEPOSITORY_CACHE_BYTES`
+    is different: it has a real default (`depository.DEFAULT_CACHE_BYTES`,
+    archives-depository.md §2) and is never part of "configured or not".
+    The device directory may instead come from the one-line file
+    `LIBRARY_DEPOSITORY_DIR_FILE` names (`depository.device_dir_setting`),
+    which is how the shipped plists name it.
+    """
+    device_dir = depository.device_dir_setting()
+    key_file = os.environ.get("LIBRARY_DEPOSITORY_KEY_FILE")
+    cache_dir = os.environ.get("LIBRARY_DEPOSITORY_CACHE_DIR")
+    if not device_dir or not key_file or not cache_dir:
+        return None
+    cache_bytes = depository.DEFAULT_CACHE_BYTES
+    raw_cache_bytes = os.environ.get("LIBRARY_DEPOSITORY_CACHE_BYTES")
+    if raw_cache_bytes:
+        try:
+            cache_bytes = int(raw_cache_bytes)
+        except ValueError:
+            pass
+    return Path(device_dir), Path(key_file), Path(cache_dir), cache_bytes
+
+
+def _depository_volume_plaintext(volume_id: str) -> bytes:
+    """The decrypted bytes of volume `volume_id`, from the local cache when
+    already verified there, or fetched from the device, decrypted and
+    cached otherwise (archives-depository.md §2, §6 decision 2: "a volume
+    already verified in the local cache is served while the device is
+    unreachable" — so the cache is checked FIRST, and the device is never
+    touched on a cache hit).
+
+    Raises `DepositoryUnavailable` for every way this can fail to answer:
+    unconfigured, no registered device id, the device unreachable, or a
+    key, read-back or decryption failure. Never raises for a reason a
+    caller could tell apart and act on differently — the row is known to
+    exist (its catalogue entry is this function's own caller's reason for
+    calling), so every failure here is the same "try again later" to a
+    reader.
+    """
+    env = _depository_env()
+    if env is None:
+        raise DepositoryUnavailable("the Archives Depository is not configured")
+    device_dir, key_file, cache_dir, cache_bytes = env
+    cache = depository.VolumeCache(cache_dir, cache_bytes)
+    plaintext = cache.get(volume_id)
+    if plaintext is not None:
+        return plaintext
+    conn = connect()
+    try:
+        volume_row = conn.execute(
+            "SELECT plaintext_sha256 FROM depository_volumes "
+            "WHERE volume_id = ?", (volume_id,)).fetchone()
+        state_row = conn.execute(
+            "SELECT value FROM depository_state WHERE key = ?",
+            (DEPOSITORY_ID_STATE_KEY,)).fetchone()
+    finally:
+        conn.close()
+    if volume_row is None or volume_row["plaintext_sha256"] is None:
+        raise DepositoryUnavailable(
+            f"volume {volume_id!r} has no recorded plaintext hash to "
+            f"verify against")
+    if state_row is None:
+        raise DepositoryUnavailable("the depository device is not registered")
+    device = depository.DeviceDir(device_dir)
+    if not device.reachable(state_row["value"]):
+        raise DepositoryUnavailable("the depository device is unreachable")
+    try:
+        key = depository.load_key(key_file)
+        ciphertext = device.read_volume(volume_id)
+        plaintext = depository.decrypt_volume(ciphertext, key)
+        cache.put(volume_id, plaintext, volume_row["plaintext_sha256"])
+    except (OSError, depository.KeyRefused, depository.CacheCorrupt,
+           depository.DeviceReadBackMismatch, depository.InvalidTag,
+           depository.VolumeFormatError) as exc:
+        # The full exception, path and account name included, goes to the
+        # service log only — a caller gets the same fixed, bounded wording
+        # for every one of these causes, the same split `cold_unavailable_
+        # reason` draws for the cold tier's own unreachable-database text
+        # (security-reviewer, PR #388 round 1).
+        print(f"library: depository volume {volume_id!r} could not be "
+              f"fetched — {type(exc).__name__}: {exc}", file=sys.stderr)
+        raise DepositoryUnavailable(
+            "the volume could not be fetched") from exc
+    return plaintext
+
+
+def depository_signal_by_id(signal_id: str, volume_id: str) -> sqlite3.Row:
+    """The full row for an archived signal, read from its volume through
+    the local cache (archives-depository.md §3: "store.
+    depository_signal_by_id(id) returns the full row from the volume,
+    through the cache") — `body` and `meta` included, unlike the
+    catalogue row that led here. Raises `DepositoryUnavailable` when the
+    volume cannot be fetched, and never returns `None`: the caller already
+    confirmed the catalogue names this id in this volume."""
+    plaintext = _depository_volume_plaintext(volume_id)
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.deserialize(plaintext)
+        row = conn.execute(
+            f"SELECT {','.join(TWO_TIER_SIGNAL_COLUMNS)} FROM signals "
+            "WHERE id = ?", (signal_id,)).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        # The volume and signal ids go to the service log only, the same
+        # split `_depository_volume_plaintext`'s own except clause draws
+        # for its causes — a caller gets the same fixed, bounded wording
+        # regardless of cause (security-reviewer, PR #388 round 2).
+        print(f"library: volume {volume_id!r} does not contain signal "
+              f"{signal_id!r}", file=sys.stderr)
+        raise DepositoryUnavailable("the archived signal could not be read")
+    return row
+
+
+def depository_blob(ref: str, volume_id: str) -> bytes:
+    """A blob's content from volume `volume_id`, through the same cache
+    `depository_signal_by_id` uses — `get_signal_blob`'s own fallback once
+    the local blob store no longer holds it (archives-depository.md §3:
+    "reads the local blob store first, then the volume"). Raises
+    `FileNotFoundError` when the volume has no such blob, matching
+    `blobs.read_blob`'s own contract so a caller's existing handling for
+    "this signal's blob is missing from storage" covers both tiers
+    without a second code path; raises `DepositoryUnavailable` when the
+    volume itself could not be fetched."""
+    plaintext = _depository_volume_plaintext(volume_id)
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.deserialize(plaintext)
+        row = conn.execute(
+            "SELECT content FROM blobs WHERE ref = ?", (ref,)).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        raise FileNotFoundError(
+            f"blob {ref!r} is not in volume {volume_id!r}")
+    return row[0]
 
 
 _CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -1018,8 +1391,20 @@ SIGNAL_COLUMNS = ("id", "source", "kind", "actor", "ingested_by", "product",
 # column` rather than silently misaligning which value lands under which name.
 TWO_TIER_SIGNAL_COLUMNS = (*SIGNAL_COLUMNS, "ingested_at", "embedded_at")
 
+# `depository_catalogue` carries every `TWO_TIER_SIGNAL_COLUMNS` column
+# except `body` and `meta` (archives-depository.md §3) — this is that
+# column list with `NULL AS body`/`NULL AS meta` standing in for the two it
+# lacks, shared by `signals_source`'s catalogue arm and every other query
+# that reads a catalogue row through `signal_dict`'s own column shape
+# (`_catalogue_dedup_existing`), so the substitution has one spelling.
+_CATALOGUE_SIGNAL_COLUMNS_SQL = ",".join(
+    "NULL AS body" if col == "body" else
+    "NULL AS meta" if col == "meta" else col
+    for col in TWO_TIER_SIGNAL_COLUMNS)
 
-def signals_source(extra_predicate: str = "", *, hot_indexed_by: str = "") -> str:
+
+def signals_source(extra_predicate: str = "", *, hot_indexed_by: str = "",
+                    include_archived: bool = False) -> str:
     """The FROM-clause source every two-tier signal read selects from: hot
     UNION ALL cold, with the cold arm's `NOT EXISTS` excluding any row the
     mover has copied to cold but not yet deleted from hot — the transient
@@ -1050,16 +1435,49 @@ def signals_source(extra_predicate: str = "", *, hot_indexed_by: str = "") -> st
     missing index is an error, not a fallback scan, so this can only be
     pushed into the arm whose schema this call already knows. Also a literal
     from the calling file, for the same reason `extra_predicate` is.
+
+    **`include_archived` ADDS A THIRD ARM over `main.depository_catalogue`**
+    (archives-depository.md §3, §4, protocol minor 1.1): the rows a kind's
+    deposit window has moved to the Depository, excluded by `NOT EXISTS`
+    from both hot and cold the same way the cold arm already excludes a row
+    the mover copied but has not yet deleted from hot. The catalogue has no
+    `body` or `meta`, so the arm selects `NULL` for both, in place. Every
+    arm also carries a literal `archived` column (`0` for hot and cold, `1`
+    for the catalogue), since nothing else in the unioned row shape tells a
+    caller which arm it came from — `0` and `1` so the two forms can be
+    told apart by ordinary tests rather than SQLite's `NULL`-is-falsy rule.
+    `extra_predicate` is pushed into this arm too, ahead of its own
+    `NOT EXISTS` pair, for the same seekability reason it is pushed into the
+    other two — a predicate with a placeholder needs its value bound a
+    THIRD time, in this arm's position (hot, cold, catalogue), when
+    `include_archived` is set.
+
+    Defaults to `False`, and the two arms it adds nothing to are byte-for-
+    byte what they were before this parameter existed — every caller that
+    does not pass it keeps the exact column shape it already reads.
     """
     cols = ",".join(TWO_TIER_SIGNAL_COLUMNS)
     indexed_by = f" INDEXED BY {hot_indexed_by}" if hot_indexed_by else ""
     hot_where = f" WHERE {extra_predicate}" if extra_predicate else ""
     cold_extra = f"{extra_predicate} AND " if extra_predicate else ""
+    if not include_archived:
+        return (
+            f"(SELECT {cols} FROM main.signals{indexed_by}{hot_where} "
+            f"UNION ALL "
+            f"SELECT {cols} FROM {COLD_SCHEMA}.signals c WHERE {cold_extra}"
+            f"NOT EXISTS (SELECT 1 FROM main.signals h WHERE h.id = c.id))")
+    catalogue_cols = _CATALOGUE_SIGNAL_COLUMNS_SQL
+    catalogue_extra = f"{extra_predicate} AND " if extra_predicate else ""
     return (
-        f"(SELECT {cols} FROM main.signals{indexed_by}{hot_where} "
+        f"(SELECT {cols}, 0 AS archived FROM main.signals{indexed_by}{hot_where} "
         f"UNION ALL "
-        f"SELECT {cols} FROM {COLD_SCHEMA}.signals c WHERE {cold_extra}"
-        f"NOT EXISTS (SELECT 1 FROM main.signals h WHERE h.id = c.id))")
+        f"SELECT {cols}, 0 AS archived FROM {COLD_SCHEMA}.signals c WHERE {cold_extra}"
+        f"NOT EXISTS (SELECT 1 FROM main.signals h WHERE h.id = c.id) "
+        f"UNION ALL "
+        f"SELECT {catalogue_cols}, 1 AS archived FROM main.depository_catalogue d "
+        f"WHERE {catalogue_extra}"
+        f"NOT EXISTS (SELECT 1 FROM main.signals h WHERE h.id = d.id) AND "
+        f"NOT EXISTS (SELECT 1 FROM {COLD_SCHEMA}.signals c WHERE c.id = d.id))")
 
 
 # **THE ONE DEFINITION OF WHAT A PRIVACY CLASS MAY BE**, and the one spelling of
@@ -1689,11 +2107,24 @@ def insert_signal(row: dict, can_return_existing, *,
     removes its key from hot's `UNIQUE (dedup_key)` constraint, so a repost
     of an already-moved signal's `dedup_key` would otherwise mint a second,
     live row with a key `main.signals` no longer enforces uniqueness over.
-    `_cold_dedup_existing` may raise `ColdTierUnavailable` on a cold-tier
+    `_dedup_existing` may raise `ColdTierUnavailable` on a cold-tier
     attach failure — that propagates to the caller rather than being
     swallowed here, the same way `WritesDisabled` already does, so a caller
     can answer 503 (or swallow it as its own best-effort contract requires)
     rather than silently minting a duplicate.
+
+    **A `dedup_key` matching an archived row answers from the catalogue
+    alone, and never touches the device** (archives-depository.md §6
+    decision 3, approved 2026-11-18): `signal_dict`'s default `archived=
+    None` already reads the catalogue's own `NULL` `body`/`meta` columns
+    (`_catalogue_dedup_existing`'s column shape), which is what gives this
+    reply `body: null` and `meta: {}` without a separate branch; `"archived":
+    true` is added here because `signal_dict` only sets that key when
+    told `archived=True`, which would ALSO drop `body`/`meta` — the shape
+    a list row carries, not the shape this reply needs. `dedup_key` and
+    `embedded_at` stay unserved exactly as they are for a live row's
+    idempotent reply, since `signal_dict` never serves either regardless
+    of `archived`.
     """
     # CHECKED AGAIN HERE, not only at the route. The route is where the caller
     # gets a readable 400; this is what stops the NEXT write route storing a
@@ -1707,16 +2138,15 @@ def insert_signal(row: dict, can_return_existing, *,
     conn = connect_rw()
     try:
         if row["dedup_key"]:
-            existing = conn.execute(
-                "SELECT * FROM signals WHERE dedup_key = ?",
-                (row["dedup_key"],)).fetchone()
-            if existing is None:
-                existing = _cold_dedup_existing(conn, row["dedup_key"])
+            existing, archived = _dedup_existing(conn, row["dedup_key"])
             if existing is not None:
                 if not can_return_existing(dict(existing)):
                     return 409, {"error": "dedup_key already in use"}
-                return 200, {**signal_dict(existing, reveal_human=reveal_human),
-                             "idempotent": True}
+                reply = {**signal_dict(existing, reveal_human=reveal_human),
+                         "idempotent": True}
+                if archived:
+                    reply["archived"] = True
+                return 200, reply
         now = _dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None)
         values = dict(row)
         # `ingested_at` is stamped here because it means "when this service took
@@ -1737,14 +2167,13 @@ def insert_signal(row: dict, can_return_existing, *,
             conn.rollback()
             if not row["dedup_key"]:
                 return 409, {"error": "conflict"}
-            existing = conn.execute(
-                "SELECT * FROM signals WHERE dedup_key = ?",
-                (row["dedup_key"],)).fetchone()
-            if existing is None:
-                existing = _cold_dedup_existing(conn, row["dedup_key"])
+            existing, archived = _dedup_existing(conn, row["dedup_key"])
             if existing is not None and can_return_existing(dict(existing)):
-                return 200, {**signal_dict(existing, reveal_human=reveal_human),
-                             "idempotent": True}
+                reply = {**signal_dict(existing, reveal_human=reveal_human),
+                         "idempotent": True}
+                if archived:
+                    reply["archived"] = True
+                return 200, reply
             return 409, {"error": "dedup_key already in use"}
         stored = conn.execute("SELECT * FROM signals WHERE id = ?",
                               (row["id"],)).fetchone()
@@ -1790,6 +2219,93 @@ def _cold_dedup_existing(conn, dedup_key: str) -> sqlite3.Row | None:
         raise ColdTierUnavailable(cold_unavailable_reason(exc)) from exc
     except Exception as exc:  # noqa: BLE001 — mirrors attach_cold_or_reason
         raise ColdTierUnavailable(cold_unavailable_reason(exc)) from exc
+
+
+def depository_catalogue_exists(conn: sqlite3.Connection | None = None) -> bool:
+    """Whether `main.depository_catalogue` exists — `True` on any real,
+    migrated database (M1 is unconditional); `False` only on a hand-rolled
+    test schema that predates it (`catalogue_row_or_absent`'s own
+    reasoning). A single indexed lookup against `sqlite_master`, never a
+    scan of the catalogue itself.
+
+    Takes an existing connection when the caller already has one open
+    (`discard_sweep._referenced_ids`, already off the event loop); opens
+    and closes its own, briefly, when none is given — `_signal_filters`'s
+    own `unreferenced_by` branch, which has no connection to reuse and
+    only runs this once per request that actually passes that parameter,
+    never on every list request.
+    """
+    owns_conn = conn is None
+    if owns_conn:
+        conn = connect()
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM main.sqlite_master WHERE type = 'table' "
+            "AND name = 'depository_catalogue'").fetchone()
+        return row is not None
+    finally:
+        if owns_conn:
+            conn.close()
+
+
+def catalogue_row_or_absent(conn, sql: str, params) -> sqlite3.Row | None:
+    """Runs a `depository_catalogue` query, answering `None` when the
+    table itself does not exist, rather than raising.
+
+    **M1 adds `depository_catalogue` unconditionally — no flag gates it —
+    so every REAL deployment has had it since that migration applied.**
+    The only schema that can lack it is a hand-rolled one: a sizeable
+    share of this repo's own tests build `main`'s tables by hand with a
+    literal `CREATE TABLE signals (...)` rather than `alembic upgrade
+    head`, predating M1 and never listing this table among them. Reading
+    the catalogue as empty there — the same answer a real, migrated,
+    merely-untouched catalogue gives — keeps every one of those fixtures
+    passing unchanged rather than asking each to carry a table its own
+    test has no use for. Every OTHER `OperationalError` propagates: that
+    is a real fault this helper has no business hiding.
+    """
+    try:
+        return conn.execute(sql, params).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc):
+            return None
+        raise
+
+
+def _catalogue_dedup_existing(conn, dedup_key: str) -> sqlite3.Row | None:
+    """The Depository catalogue's answer to `insert_signal`'s dedup check:
+    the archived row `dedup_key` names, or `None`.
+
+    **Never touches the device** (archives-depository.md §6 decision 3):
+    `depository_catalogue.dedup_key` is `UNIQUE` on its own column (M1),
+    so — unlike cold's `cold_dedup_keys` registry — the catalogue needs no
+    separate hit-then-fetch step, and nothing here opens a volume.
+    `_CATALOGUE_SIGNAL_COLUMNS_SQL` gives the row `signal_dict`'s own
+    column shape, with `NULL` standing in for the two columns the
+    catalogue never carries.
+    """
+    return catalogue_row_or_absent(
+        conn,
+        f"SELECT {_CATALOGUE_SIGNAL_COLUMNS_SQL} FROM depository_catalogue "
+        "WHERE dedup_key = ?", (dedup_key,))
+
+
+def _dedup_existing(conn, dedup_key: str) -> tuple[sqlite3.Row | None, bool]:
+    """`(row, archived)` for `insert_signal`'s own idempotency check, across
+    all three tiers in order — hot, cold, the Depository catalogue — so the
+    pre-check and the `IntegrityError` retry below cannot drift onto two
+    different answers for the identical lookup. `archived` is `True` only
+    for a catalogue hit, which is what tells `insert_signal` to add
+    `"archived": true` to the reply it builds from `row`."""
+    existing = conn.execute(
+        "SELECT * FROM signals WHERE dedup_key = ?", (dedup_key,)).fetchone()
+    if existing is not None:
+        return existing, False
+    existing = _cold_dedup_existing(conn, dedup_key)
+    if existing is not None:
+        return existing, False
+    existing = _catalogue_dedup_existing(conn, dedup_key)
+    return existing, existing is not None
 
 
 # **A SLIDING WINDOW, PER ACTOR, IN ONE PROCESS'S MEMORY.** `serve_dual.py`
@@ -2510,8 +3026,8 @@ ITEM_COLUMNS = (
     "run_id, type, created_by_kind, needs, park_reason, unpark_condition, "
     "parked_at, parent_id, found_during, topics, maturity, specification, "
     "definition_of_done, prerequisites, model_choice, model_reason, "
-    "model_set_by_client, model_acting_human, model_set_at, item_key, "
-    "short_description"
+    "model_set_by_client, model_acting_human, model_set_at, "
+    "model_signing_certificate_sha256, item_key, short_description"
 )
 
 
@@ -3000,6 +3516,32 @@ def epic_states_of(conn, rows) -> dict:
     return out
 
 
+def _model_choice_dict(row: sqlite3.Row) -> dict:
+    """`row`'s `model_choice` family as the protocol's `model_choice` object.
+    Called only once `row["model_choice"]` is known not to be `None`.
+
+    **`signing_certificate_sha256` is added only when the column is both
+    PRESENT and non-null**, never as an explicit `None` — so a row from a
+    database predating `model_signing_certificate_sha256`, or from a test
+    fixture that never carried it, renders exactly the five-field shape
+    this dict always has, and an unsigned choice (the column NULL after
+    this migration) renders the same five fields too
+    (platform/contracts/library-protocol §6.2: "existing records and
+    today's clients see an unchanged shape")."""
+    choice = {
+        "model": row["model_choice"],
+        "reason": row["model_reason"],
+        "set_by_client": row["model_set_by_client"],
+        "acting_human": row["model_acting_human"],
+        "set_at": _iso(row["model_set_at"]),
+    }
+    if ("model_signing_certificate_sha256" in row.keys()
+            and row["model_signing_certificate_sha256"]):
+        choice["signing_certificate_sha256"] = \
+            row["model_signing_certificate_sha256"]
+    return choice
+
+
 def item_dict(row: sqlite3.Row, *, claim, prerequisites, epic_state) -> dict:
     """One work item in protocol shape.
 
@@ -3124,14 +3666,11 @@ def item_dict(row: sqlite3.Row, *, claim, prerequisites, epic_state) -> dict:
         "blocked": blocked,
         # The operator's model choice (`POST /items/{id}/model`), or None. The
         # client and human are what the route recorded: the client from the
-        # credential, the human as reported and not verified.
-        "model_choice": None if row["model_choice"] is None else {
-            "model": row["model_choice"],
-            "reason": row["model_reason"],
-            "set_by_client": row["model_set_by_client"],
-            "acting_human": row["model_acting_human"],
-            "set_at": _iso(row["model_set_at"]),
-        },
+        # credential, the human as reported and not verified (or, on a signed
+        # act, the person the signing certificate names — see
+        # `_model_choice_dict`).
+        "model_choice": (None if row["model_choice"] is None
+                         else _model_choice_dict(row)),
     }
 
 
@@ -3175,7 +3714,8 @@ def course_dict(row: sqlite3.Row) -> dict:
     }
 
 
-def signal_dict(row: sqlite3.Row, *, reveal_human: bool = False) -> dict:
+def signal_dict(row: sqlite3.Row, *, reveal_human: bool = False,
+                archived: bool | None = None) -> dict:
     """One Archives record.
 
     **`body` is included and `privacy_class` travels with it**, so a caller can
@@ -3191,6 +3731,16 @@ def signal_dict(row: sqlite3.Row, *, reveal_human: bool = False) -> dict:
     an internal index stamp a caller cannot act on. `ingested_by` is different and
     is now served: it says which identity captured the row, which is provenance a
     reader can use rather than a key a reader can abuse.
+
+    **`archived` IS `None` BY DEFAULT, AND THAT IS NOT THE SAME AS `False`.**
+    `None` means the caller is not telling this row's archived state at all —
+    the shape a protocol-1.0 caller must keep seeing forever (contract §3.8:
+    "exactly today's lists"), with no `archived` key on the response. A
+    caller at protocol minor 1.1 passes an explicit `True` or `False` for
+    EVERY row, live or archived, so the key is present either way. `True`
+    additionally drops `body` and `meta`, the two fields the Depository's
+    catalogue never carries — every other key is read the same as a live
+    row's, `row["body"]`/`row["meta"]` simply never read for one.
     """
     out = {
         "id": row["id"],
@@ -3200,13 +3750,17 @@ def signal_dict(row: sqlite3.Row, *, reveal_human: bool = False) -> dict:
         "actor": row["actor"],
         "ingested_by": row["ingested_by"],
         "product": row["product"],
-        "body": row["body"],
-        "refs": _json_or(row["refs"], {}),
-        "meta": _json_or(row["meta"], {}),
-        "privacy_class": row["privacy_class"],
-        "produced_at": _iso(row["produced_at"]),
-        "ingested_at": _iso(row["ingested_at"]),
     }
+    if not archived:
+        out["body"] = row["body"]
+    out["refs"] = _json_or(row["refs"], {})
+    if not archived:
+        out["meta"] = _json_or(row["meta"], {})
+    out["privacy_class"] = row["privacy_class"]
+    out["produced_at"] = _iso(row["produced_at"])
+    out["ingested_at"] = _iso(row["ingested_at"])
+    if archived is not None:
+        out["archived"] = archived
     # **WITHHELD BY DEFAULT, AND THE ASYMMETRY IS THE BUG THIS CLOSES**
     # (security-reviewer, PR #48). `ingested_by` says which CREDENTIAL captured
     # the row and is provenance any reader may have. `acting_human` names a
@@ -4073,11 +4627,38 @@ def ledger_lane_total(conn, ledger_id: str, day: str, lane: str) -> int:
     return row["s"]
 
 
+def ledger_subscription_total(conn, ledger_id: str, day: str) -> int:
+    """Micro-dollars of unvoided spend on this ledger for this day whose
+    `lane` is a member of `NON_ENFORCEABLE_LEDGER_LANES` — the one total
+    `subscription_cap_usd_micro` reads (platform/decisions/0109).
+
+    **Combines `subscription` and `openai-subscription` into one figure,
+    deliberately** — the single subscription cap a human sets is one
+    threshold on the day's whole non-enforceable spend, not one per
+    subscription. This is a different question from `ledger_lane_total`'s,
+    which stays an exact per-lane match for `GET /ledgers`' own `lanes`
+    breakdown and for the reason that breakdown exists (so a reader can
+    still tell which subscription a crossing came from); this total is
+    what the cap itself is compared against. Neither this total nor
+    `ledger_lane_total`'s ever joins `ledger_total`'s enforceable figure —
+    that split is unchanged.
+    """
+    lanes = sorted(NON_ENFORCEABLE_LEDGER_LANES)
+    placeholders = ",".join("?" * len(lanes))
+    row = conn.execute(
+        f"SELECT COALESCE(SUM(usd_micro), 0) s FROM ledger_entries "
+        f"WHERE ledger_id = ? AND day = ? AND lane IN ({placeholders}) "
+        f"AND voided_at IS NULL",
+        (ledger_id, day, *lanes)).fetchone()
+    return row["s"]
+
+
 LEDGER_STATE_UNCAPPED = "uncapped"
 LEDGER_STATE_OK = "ok"
 LEDGER_STATE_WARNING = "warning"
 LEDGER_STATE_SOFT_CAPPED = "soft_capped"
 LEDGER_STATE_HARD_CAPPED = "hard_capped"
+LEDGER_STATE_SUBSCRIPTION_CAPPED = "subscription_capped"
 
 
 def ledger_state(ledger_row, total_micro: int) -> str:
@@ -4135,15 +4716,79 @@ def _crossed_threshold(ledger_row, before_micro: int, after_micro: int) -> str |
     return crossed
 
 
-def record_spend(row: dict) -> tuple[bool, dict, str | None]:
+def subscription_capped(ledger_row, subscription_total_micro: int) -> bool:
+    """Whether `subscription_total_micro` has reached `ledger_row`'s
+    `subscription_cap_usd_micro`, or `False` when none is set
+    (platform/decisions/0109). Reads `ledger_subscription_total`'s figure
+    alone — never `ledger_total`'s enforceable one, and nothing adds the
+    two."""
+    cap = ledger_row["subscription_cap_usd_micro"]
+    return cap is not None and subscription_total_micro >= cap
+
+
+def _crossed_subscription_cap(ledger_row, before_micro: int, after_micro: int) -> bool:
+    """Whether this entry newly crossed `subscription_cap_usd_micro` —
+    `_crossed_threshold`'s reasoning, applied to the one subscription
+    threshold rather than to warn/soft/hard."""
+    cap = ledger_row["subscription_cap_usd_micro"]
+    return cap is not None and before_micro < cap <= after_micro
+
+
+def ledger_state_with_subscription(ledger_row, total_micro: int,
+                                   subscription_total_micro: int) -> str:
+    """`ledger_state`'s answer, overridden to `subscription_capped` when the
+    subscription cap has been reached and the enforceable axis has not
+    already produced a refusing state of its own.
+
+    **A ledger already `soft_capped` or `hard_capped` keeps reporting that**,
+    never `subscription_capped`: the enforceable axis is already the most
+    severe answer admission gives for this ledger, and overwriting it would
+    hide that crossing from a reader of this one field. Otherwise — `ok`,
+    `warning` or `uncapped` — a subscription crossing is the most severe
+    thing actually constraining this project right now, so it is what this
+    field reports.
+
+    **The two totals are never added.** `ledger_state` still reads only
+    `total_micro`, the enforceable figure; `subscription_total_micro` is
+    compared against `subscription_cap_usd_micro` alone, through
+    `subscription_capped`.
+    """
+    state = ledger_state(ledger_row, total_micro)
+    if state in (LEDGER_STATE_SOFT_CAPPED, LEDGER_STATE_HARD_CAPPED):
+        return state
+    if subscription_capped(ledger_row, subscription_total_micro):
+        return LEDGER_STATE_SUBSCRIPTION_CAPPED
+    return state
+
+
+def record_spend(row: dict) -> tuple[bool, dict, str | None, int | None]:
     """Append one spend entry and move the day's total, atomically.
 
-    Returns `(idempotent, entry, crossed)` — `idempotent` True when
-    `dedup_key` matched a row already filed against THIS SAME `ledger_id`, in
-    which case the total is NOT moved again and the stored row is returned
-    unchanged. `crossed` is which threshold (`warn`, `soft_cap`, `hard_cap`)
-    this entry newly crossed, or None — always None when idempotent, since
-    nothing new happened.
+    Returns `(idempotent, entry, crossed, cards_revoked)` — `idempotent`
+    True when `dedup_key` matched a row already filed against THIS SAME
+    `ledger_id`, in which case the total is NOT moved again and the stored
+    row is returned unchanged. `crossed` is which threshold (`warn`,
+    `soft_cap`, `hard_cap`, `subscription_cap`) this entry newly crossed, or
+    None — always None when idempotent, since nothing new happened.
+
+    **`subscription_cap` is a fifth, independent crossing** reading
+    `ledger_subscription_total`'s figure against `subscription_cap_usd_micro`
+    alone, never the enforceable total `warn`/`soft_cap`/`hard_cap` read
+    (platform/decisions/0109). An entry's lane decides which of the two
+    totals it can ever move, so one entry never crosses both — the checks
+    below run independently and whichever total this entry actually moved is
+    the only one that can report a crossing.
+
+    **`cards_revoked` is how many library cards a `hard_cap` crossing
+    revoked, or None whenever `crossed != "hard_cap"`** — including a
+    `subscription_cap` crossing, which revokes nothing: the decision that
+    added the subscription cap does not name `library_cards.revoke_for_hard_cap`,
+    so this function never calls it for that crossing
+    (library/specs/library-card-credential-and-revocation-plan §5). The
+    revocation runs inside this same `BEGIN IMMEDIATE`, through
+    `library_cards.revoke_for_hard_cap` — imported inside this function
+    because `library_cards` imports this module at its own top level — so a
+    crossing and the revocation it causes commit or roll back together.
 
     **A `dedup_key` match on a DIFFERENT ledger raises `DedupKeyTaken`
     instead of replaying it** (CQ·107). `dedup_key` is unique across the
@@ -4249,7 +4894,7 @@ def record_spend(row: dict) -> tuple[bool, dict, str | None]:
                 # amount or lane.
                 if existing["ledger_id"] != row["ledger_id"]:
                     raise DedupKeyTaken(dedup_key)
-                return True, dict(existing), None
+                return True, dict(existing), None, None
         # **THE PROPORTIONATE BOUND IS CHECKED HERE, INSIDE THE TRANSACTION AND
         # AFTER THE DEDUP SHORT-CIRCUIT ABOVE** (reviewer, PR #50 round 3).
         #
@@ -4274,6 +4919,12 @@ def record_spend(row: dict) -> tuple[bool, dict, str | None]:
         # crossing computed below is judged against a total this entry has not
         # yet moved. `ledger_total` reads the same row the write below updates.
         before_micro = ledger_total(conn, row["ledger_id"], row["day"])
+        # THE SUBSCRIPTION TOTAL BEFORE THIS ENTRY, read the same way and for
+        # the same reason — `ledger_subscription_total`'s figure is what
+        # `subscription_cap_usd_micro` is compared against, never
+        # `before_micro`'s enforceable one.
+        before_subscription_micro = ledger_subscription_total(
+            conn, row["ledger_id"], row["day"])
         if ledger_row is not None:
             ceiling, basis, basis_micro = report_ceiling_micro(ledger_row)
             if row["usd_micro"] > ceiling:
@@ -4385,18 +5036,52 @@ def record_spend(row: dict) -> tuple[bool, dict, str | None]:
             # entry as one the pre-check matched.
             if won["ledger_id"] != row["ledger_id"]:
                 raise DedupKeyTaken(dedup_key)
-            return True, dict(won), None
-        conn.commit()
+            return True, dict(won), None, None
         # `after_micro` MATCHES WHAT WAS ACTUALLY WRITTEN ABOVE, not simply
         # "before plus this report": a non-enforceable-lane entry left
         # `ledger_days` untouched, and crediting it here would report a
         # crossing that never happened to the number admission control reads.
         after_micro = before_micro + row["usd_micro"] if enforceable else before_micro
+        # THE MIRROR FOR THE SUBSCRIPTION TOTAL: an enforceable-lane entry
+        # (or one with no lane) never joins it, so it stays at its `before`
+        # value exactly as `after_micro` stays at its `before` value for a
+        # non-enforceable entry above. `enforceable` already names "lane not
+        # in NON_ENFORCEABLE_LEDGER_LANES", so its negation is this total's
+        # own membership test.
+        after_subscription_micro = (before_subscription_micro + row["usd_micro"]
+                                    if not enforceable else before_subscription_micro)
         crossed = (_crossed_threshold(ledger_row, before_micro, after_micro)
                   if ledger_row is not None else None)
+        # ONE ENTRY NEVER CROSSES BOTH: its lane decided above which of the
+        # two totals it could move at all, so at most one of the two checks
+        # here ever has a moved total to find a crossing in. Checked only
+        # when the enforceable side found nothing, so a hard-cap crossing
+        # (which this function must still revoke cards for) is never
+        # shadowed by a subscription check running first.
+        if crossed is None and ledger_row is not None and _crossed_subscription_cap(
+                ledger_row, before_subscription_micro, after_subscription_micro):
+            crossed = "subscription_cap"
+        # **THE REVOCATION SHARES THIS TRANSACTION, BEFORE THE COMMIT BELOW**
+        # (library/specs/library-card-credential-and-revocation-plan §5):
+        # `crossed` has to be known before `conn.commit()` rather than after,
+        # which is why it moved up from where it used to sit. No savepoint
+        # and no retry around it — no occurrence of this write failing on its
+        # own exists, so an `sqlite3.Error` here fails the whole post exactly
+        # as an error from any other statement in this transaction would,
+        # and the caller's retry on its `dedup_key` records the spend and
+        # revokes the cards together.
+        cards_revoked = None
+        if crossed == "hard_cap":
+            # IMPORTED HERE, NOT AT MODULE LEVEL: `library_cards` imports
+            # this module at its own top level, so a top-level import here
+            # would be circular.
+            import library_cards
+            cards_revoked = library_cards.revoke_for_hard_cap(
+                conn, ledger_row, row["day"], after_micro, entry_id)
+        conn.commit()
         stored = conn.execute(
             "SELECT * FROM ledger_entries WHERE id = ?", (entry_id,)).fetchone()
-        return False, dict(stored), crossed
+        return False, dict(stored), crossed, cards_revoked
     finally:
         conn.close()
 
@@ -4489,13 +5174,22 @@ def upsert_ledger(row: dict) -> dict:
     compared against any of them (issue_01M4BDRV8C47NQN5X8T82Y2B9A). It
     changes no ledger state and is read only by `agentctl`, through the
     checkout response's `budget.cap_usd`.
+
+    **`subscription_cap_usd_micro` is validated the same way and also
+    excluded from that ordering** (platform/decisions/0109). It bounds the
+    day's whole non-enforceable total `ledger_subscription_total` reads, not
+    the enforceable total warn/soft/hard read, so it is not compared against
+    any of them. Unlike `per_run_cap_usd_micro`, it DOES change what this
+    ledger's combined state (`ledger_state_with_subscription`) reports and
+    does refuse a checkout once reached — just never through `ledger_state`
+    or `_crossed_threshold`, which stay exactly as they were.
     """
     if row["scope_kind"] not in LEDGER_SCOPES:
         raise ValueError(
             f"scope_kind {row['scope_kind']!r} is not one of {sorted(LEDGER_SCOPES)}")
     caps = {}
     for field in ("warn_usd_micro", "soft_cap_usd_micro", "hard_cap_usd_micro",
-                  "per_run_cap_usd_micro"):
+                  "per_run_cap_usd_micro", "subscription_cap_usd_micro"):
         value = row.get(field)
         if value is None:
             caps[field] = None
@@ -4527,22 +5221,42 @@ def upsert_ledger(row: dict) -> dict:
             conn.execute(
                 "INSERT INTO ledgers (id, scope_kind, scope_id, warn_usd_micro, "
                 " soft_cap_usd_micro, hard_cap_usd_micro, per_run_cap_usd_micro, "
-                " state, granted_by, created_at, updated_at) "
-                "VALUES (?,?,?,?,?,?,?,'live',?,?,?)",
+                " subscription_cap_usd_micro, state, granted_by, created_at, "
+                " updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,'live',?,?,?)",
                 (ledger_id, row["scope_kind"], row["scope_id"],
                  caps["warn_usd_micro"], caps["soft_cap_usd_micro"],
                  caps["hard_cap_usd_micro"], caps["per_run_cap_usd_micro"],
+                 caps["subscription_cap_usd_micro"],
                  row["granted_by"], now_iso, now_iso))
         else:
             ledger_id = existing["id"]
-            conn.execute(
-                "UPDATE ledgers SET warn_usd_micro = ?, soft_cap_usd_micro = ?, "
-                "hard_cap_usd_micro = ?, per_run_cap_usd_micro = ?, "
-                "granted_by = ?, updated_at = ? "
-                "WHERE id = ?",
-                (caps["warn_usd_micro"], caps["soft_cap_usd_micro"],
-                 caps["hard_cap_usd_micro"], caps["per_run_cap_usd_micro"],
-                 row["granted_by"], now_iso, ledger_id))
+            # A ROW WITHOUT THE `subscription_cap_usd_micro` KEY KEEPS THE
+            # STORED ONE. `PUT /ledgers` below Library-Protocol 1.4 cannot
+            # carry the field at all, and Orient's caps form sends
+            # `Library-Protocol: 1` with the four older caps only, so
+            # treating the absent key as null would erase a subscription cap
+            # on every cap save there. A key present with `None` still
+            # clears it, the way every other cap is cleared.
+            if "subscription_cap_usd_micro" in row:
+                conn.execute(
+                    "UPDATE ledgers SET warn_usd_micro = ?, soft_cap_usd_micro = ?, "
+                    "hard_cap_usd_micro = ?, per_run_cap_usd_micro = ?, "
+                    "subscription_cap_usd_micro = ?, granted_by = ?, updated_at = ? "
+                    "WHERE id = ?",
+                    (caps["warn_usd_micro"], caps["soft_cap_usd_micro"],
+                     caps["hard_cap_usd_micro"], caps["per_run_cap_usd_micro"],
+                     caps["subscription_cap_usd_micro"],
+                     row["granted_by"], now_iso, ledger_id))
+            else:
+                conn.execute(
+                    "UPDATE ledgers SET warn_usd_micro = ?, soft_cap_usd_micro = ?, "
+                    "hard_cap_usd_micro = ?, per_run_cap_usd_micro = ?, "
+                    "granted_by = ?, updated_at = ? "
+                    "WHERE id = ?",
+                    (caps["warn_usd_micro"], caps["soft_cap_usd_micro"],
+                     caps["hard_cap_usd_micro"], caps["per_run_cap_usd_micro"],
+                     row["granted_by"], now_iso, ledger_id))
         conn.commit()
         return dict(conn.execute(
             "SELECT * FROM ledgers WHERE id = ?", (ledger_id,)).fetchone())
@@ -4597,8 +5311,9 @@ def ensure_live_ledger(scope_kind: str, scope_id: str) -> dict:
             conn.execute(
                 "INSERT INTO ledgers (id, scope_kind, scope_id, warn_usd_micro, "
                 " soft_cap_usd_micro, hard_cap_usd_micro, per_run_cap_usd_micro, "
-                " state, granted_by, created_at, updated_at) "
-                "VALUES (?,?,?,NULL,NULL,NULL,NULL,'live',?,?,?)",
+                " subscription_cap_usd_micro, state, granted_by, created_at, "
+                " updated_at) "
+                "VALUES (?,?,?,NULL,NULL,NULL,NULL,NULL,'live',?,?,?)",
                 (ledger_id, scope_kind, scope_id, LEDGER_AUTO_GRANTED,
                  now_iso, now_iso))
         except sqlite3.IntegrityError:

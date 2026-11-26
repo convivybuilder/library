@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <!-- A TEMPLATE, NOT A LOADABLE PLIST: every path under the installing
+       user's home carries bin/install-library's home placeholder, and
+       launchd does not expand it. Never copy this file raw. Render it
+       through that script's internal render entry point; the comment
+       above that entry point gives the exact command. -->
+<dict>
+  <key>Label</key>
+  <string>com.convivy.library.depository</string>
+  <!-- DEPLOY-PINNED, the same rule every sibling plist in this directory
+       follows (platform/decisions/0059 rule 1): a timer invokes the mover
+       from the deploy area, never the working checkout, because nobody is
+       testing anything when launchd fires this unattended.
+       depository_tier.py is exported into ~/.local/deploy/library by
+       bin/install-library like every other tracked file, so it lands here
+       automatically on the next install — this file only names the
+       deploy-area path, it does not arrange for the script to be there.
+
+       BIN/INSTALL-LIBRARY DOES NOT INSTALL OR LOAD IT. Rendering it into
+       ~/Library/LaunchAgents and loading it is the operator's own step
+       (library/specs/archives-depository.md slice 5, deploy step 3),
+       the same as cold-tier.plist and discard-sweep.plist. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>@@LIBRARY_HOME@@/.local/deploy/library/.venv/bin/python3</string>
+    <string>@@LIBRARY_HOME@@/.local/deploy/library/depository_tier.py</string>
+  </array>
+  <!-- Omits the dry run flag: a mover nobody applies moves nothing
+       cold-ward past its deposit window. `depository_tier.py` opens
+       `LIBRARY_DB` and
+       `LIBRARY_COLD_DB` through `store.py`, checks `LIBRARY_VECTORS_DB`
+       through `vectors.connect` for the vault's own "still has vectors"
+       skip, and packs/quarantines a blob through `LIBRARY_BLOB_DIR` —
+       every database variable `discard_sweep.py`'s own plist carries,
+       unchanged, plus the three depository variables
+       (archives-depository.md §2, §3). The device directory comes from
+       the one-line file `LIBRARY_DEPOSITORY_DIR_FILE` names, the same file
+       the service's own plist names, which the operator writes once the
+       device is mounted (slice 0). Until it exists, `store._depository_env`
+       reads "unconfigured", and `depository_tier.py` prints that and exits
+       0 rather than refusing to start. -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>@@LIBRARY_HOME@@</string>
+    <key>LIBRARY_DB</key>
+    <string>@@LIBRARY_HOME@@/.library/library.db</string>
+    <key>LIBRARY_COLD_DB</key>
+    <string>@@LIBRARY_HOME@@/.library/cold.db</string>
+    <key>LIBRARY_VECTORS_DB</key>
+    <string>@@LIBRARY_HOME@@/.library/vectors.db</string>
+    <key>LIBRARY_BLOB_DIR</key>
+    <string>@@LIBRARY_HOME@@/.library/blobs</string>
+    <key>LIBRARY_WRITES_ENABLED</key>
+    <string>1</string>
+    <key>LIBRARY_DEPOSITORY_DIR_FILE</key>
+    <string>@@LIBRARY_HOME@@/.library/depository-dir</string>
+    <key>LIBRARY_DEPOSITORY_KEY_FILE</key>
+    <string>@@LIBRARY_HOME@@/.library/depository.key</string>
+    <key>LIBRARY_DEPOSITORY_CACHE_DIR</key>
+    <string>@@LIBRARY_HOME@@/.library/depository-cache</string>
+  </dict>
+  <key>WorkingDirectory</key>
+  <string>@@LIBRARY_HOME@@/.local/deploy/library</string>
+  <!-- A sweep, not a server, the same shape cold-tier and discard-sweep
+       both take: RunAtLoad picks up whatever the last run missed (a
+       restart, a sleep, a prior failure) as soon as the job loads;
+       StartInterval repeats it daily after that — the plan's own cadence
+       (library/specs/archives-depository.md slice 5: "run daily
+       (StartInterval 86400)"), matching cold-tier's own day-granularity
+       reasoning rather than discard-sweep's calendar-keyed one: a deposit
+       window is day-granularity (90 to 270 days), so once a day is enough,
+       and there is no week or grace-period boundary here to key a fixed
+       clock hour to. No KeepAlive — a run that exits (0 or 1) is expected
+       to exit. -->
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartInterval</key>
+  <integer>86400</integer>
+  <!-- ~/.library is the Library's own external state area, never the
+       deploy area, which an atomic install swap replaces wholesale and
+       would destroy a log living inside it. -->
+  <key>StandardOutPath</key>
+  <string>@@LIBRARY_HOME@@/.library/depository.log</string>
+  <key>StandardErrorPath</key>
+  <string>@@LIBRARY_HOME@@/.library/depository.log</string>
+</dict>
+</plist>

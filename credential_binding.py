@@ -39,6 +39,15 @@ def sha256_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+# **THE SHAPE A LIBRARY CARD'S SECRET IS MINTED WITH** (`library_cards.issue`:
+# `"card." + secrets.token_urlsafe(32)`), named here rather than in
+# `library_cards` or `identity` so either can import it without a cycle —
+# `identity._resolve_card` needs this module for `sha256_token` already, and
+# `CredentialBindingGate` below needs to recognise the shape without reading
+# `identity` (library/specs/library-card-credential-and-revocation-plan §2).
+CARD_PREFIX = "card."
+
+
 def bind(credential_sha256: str, machine: str, *,
          note: str | None = None, now=None) -> dict:
     """Bind `credential_sha256` to `machine`, overwriting any existing
@@ -181,6 +190,18 @@ class CredentialBindingGate:
     must keep being the thing that answers it rather than this gate
     inventing a second wording for the same case.
 
+    **A card-shaped token (the `CARD_PREFIX` below) passes through
+    unchanged too, with no lookup at all.** `credential_bindings` binds a
+    FILE credential's hash to one machine; a card's binding lives on the
+    `library_cards` row itself — `bound_machine`, checked by
+    `identity._resolve_card` — so a lookup here would always miss (no card
+    is ever written to `credential_bindings`) and refuse every card before
+    `_identify` gets a chance to accept it. `MachineIdentityGate` still runs
+    first in the chain, so an unregistered or revoked certificate is refused
+    exactly as it is today; a junk card-shaped token that passes both gates
+    reaches `_identify` and is refused there, the same "no resolvable
+    identity" a request with no bearer token at all gets.
+
     **Fails closed on everything else**: no binding row for the presented
     token's hash, or a row naming a machine other than the one
     `machine_identity.MachineIdentityGate` resolved, both refuse. So does
@@ -204,6 +225,9 @@ class CredentialBindingGate:
 
         token = _bearer_token(scope)
         if token is None:
+            await self.app(scope, receive, send)
+            return
+        if token.startswith(CARD_PREFIX):
             await self.app(scope, receive, send)
             return
 

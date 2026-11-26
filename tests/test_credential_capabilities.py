@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 import app as libapp
 import identity
+import project_registry
 import protocol
 import store
 
@@ -28,6 +29,26 @@ WITHHELD = "withheld-client-token"
 def _h(token):
     return {"Authorization": f"Bearer {token}",
             protocol.HEADER: str(protocol.CURRENT)}
+
+
+def _seed_registry_row(db_path, slug, entry, create_table=True):
+    """A `project_registry` row for `slug`, written directly against
+    `db_path`'s vault. A crew-bound credential (§2.7 rule 1) now needs a
+    row to resolve at all, so a test whose point is something other than
+    entity narrowing still has to give its crew one."""
+    conn = sqlite3.connect(db_path)
+    if create_table:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS project_registry (
+                id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE,
+                entry TEXT NOT NULL, updated_at TEXT NOT NULL,
+                updated_by TEXT NOT NULL)""")
+    conn.execute(
+        "INSERT INTO project_registry (slug, entry, updated_at, updated_by) "
+        "VALUES (?,?,?,?)",
+        (slug, json.dumps(entry), "2026-11-09 00:00:00.000000", "t"))
+    conn.commit()
+    conn.close()
 
 
 @pytest.fixture
@@ -111,9 +132,12 @@ def test_whoami_separates_role_from_entry(env):
     assert w["withheld_by_entry"] == ["signal.ack"]
     assert "signal.ack" not in w["capabilities"]
     assert "signal.ack" not in w["from_role"]
-    # /whoami keeps its exact shape for callers that compare it whole.
+    # /whoami keeps its exact shape for callers that compare it whole,
+    # `entity` joining it under version 1 as an additive field (§2.7), and
+    # `crew`/`profile` joining it the same way (CQ·281).
     assert set(client.get("/whoami", headers=_h(GRANTED)).json()) == {
-        "actor", "kind", "products", "capabilities"}
+        "actor", "kind", "products", "capabilities", "entity", "crew",
+        "profile"}
     assert client.get("/whoami/capabilities?actor=x",
                       headers=_h(GRANTED)).status_code == 400
 
@@ -294,6 +318,50 @@ def test_an_agent_entry_can_grant_machine_verify(env):
     assert g["from_entry"] == ["machine.verify"]
 
 
+def test_reference_sync_is_on_no_role_and_is_not_human_reserved():
+    """library/specs/reference-room-sync-over-the-listener §2: known, so an
+    entry can `grant` it, but absent from every `ROLE_CAPS` value including
+    `approved_client` — it reaches a credential only through its own
+    entry's `grants`, never through a role."""
+    assert "reference.sync" in identity._known_capabilities()
+    assert "reference.sync" not in identity.HUMAN_RESERVED_CAPS
+    for role, caps in identity.ROLE_CAPS.items():
+        assert "reference.sync" not in caps, role
+
+
+def test_an_agent_entry_can_grant_reference_sync(env):
+    client, write, *_ = env
+    write({GRANTED: {"name": "syncer", "products": ["*"],
+                     "grants": ["reference.sync"]}})
+    assert "reference.sync" not in client.get(
+        "/whoami/capabilities", headers=_h(AGENT)).json()["capabilities"]
+    g = client.get("/whoami/capabilities", headers=_h(GRANTED)).json()
+    assert "reference.sync" in g["capabilities"]
+    assert g["from_entry"] == ["reference.sync"]
+
+
+def test_reference_person_save_is_on_no_role_and_is_not_human_reserved():
+    """platform/contracts/library-protocol §2.2, platform/decisions/0104:
+    known, so an entry can `grant` it, but absent from every `ROLE_CAPS`
+    value including `approved_client` — it reaches a credential only
+    through its own entry's `grants`, never through a role."""
+    assert "reference.person_save" in identity._known_capabilities()
+    assert "reference.person_save" not in identity.HUMAN_RESERVED_CAPS
+    for role, caps in identity.ROLE_CAPS.items():
+        assert "reference.person_save" not in caps, role
+
+
+def test_an_agent_entry_can_grant_reference_person_save(env):
+    client, write, *_ = env
+    write({GRANTED: {"name": "bosun-kb-apply", "products": ["*"],
+                     "grants": ["reference.person_save"]}})
+    assert "reference.person_save" not in client.get(
+        "/whoami/capabilities", headers=_h(AGENT)).json()["capabilities"]
+    g = client.get("/whoami/capabilities", headers=_h(GRANTED)).json()
+    assert "reference.person_save" in g["capabilities"]
+    assert g["from_entry"] == ["reference.person_save"]
+
+
 @pytest.mark.parametrize("bad", [{"grants": "signal.ack"}, {"grants": [1]},
                                  {"withholds": {"a": 1}}])
 def test_a_grant_field_of_the_wrong_shape_is_refused(env, bad):
@@ -383,6 +451,42 @@ def test_an_orchestrator_entry_naming_registry_write_in_grants_loads(env):
     client, write, *_ = env
     write({GRANTED: {"name": "orc", "products": ["*"], "kind": "orchestrator",
                      "grants": ["registry.write"]}})
+    r = client.get("/whoami", headers=_h(GRANTED))
+    assert r.status_code == 200, r.text
+
+
+def test_registry_scope_is_held_by_scope_operator_alone():
+    """platform/decisions/0107: a walk of every role set, so a future role
+    gaining `registry.scope` by accident — a union built over
+    `scope_operator`, a copy-paste into another literal — fails here
+    rather than only in a route test that happened to miss it."""
+    for role, caps in identity.ROLE_CAPS.items():
+        if role == "scope_operator":
+            assert caps == frozenset({"registry.scope"}), role
+        else:
+            assert "registry.scope" not in caps, role
+
+
+@pytest.mark.parametrize("kind", [None, "system", "agent", "orchestrator"])
+def test_a_non_scope_operator_entry_naming_registry_scope_in_grants_is_refused(
+        env, kind):
+    """`registry.scope` is scope_operator-only at the entry level too
+    (`identity._entry_capabilities`), the same shape `roster.write` and
+    `registry.write` are refused in for any kind but their own role."""
+    client, write, *_ = env
+    entry = {"name": "sneaky", "products": ["*"], "grants": ["registry.scope"]}
+    if kind:
+        entry["kind"] = kind
+    write({GRANTED: entry})
+    assert client.get("/whoami", headers=_h(GRANTED)).status_code == 401
+    assert client.get("/whoami", headers=_h(AGENT)).status_code == 200
+
+
+def test_a_scope_operator_entry_naming_registry_scope_in_grants_loads(env):
+    client, write, *_ = env
+    write({GRANTED: {"name": "scoper", "products": ["*"],
+                     "kind": "scope_operator",
+                     "grants": ["registry.scope"]}})
     r = client.get("/whoami", headers=_h(GRANTED))
     assert r.status_code == 200, r.text
 
@@ -670,6 +774,7 @@ def test_a_profile_segment_past_the_maximum_length_is_refused(env):
 @pytest.mark.parametrize("kind", [None, "system", "customer_reader", "orchestrator"])
 def test_a_valid_crew_on_an_agents_file_entry_resolves(env, kind):
     client, write, *_ = env
+    _seed_registry_row(store.DB_PATH, "shipwright", {"repos": []})
     entry = {"name": "shipwright", "products": ["*"], "crew": "shipwright"}
     if kind:
         entry["kind"] = kind
@@ -710,9 +815,13 @@ def test_a_crew_on_a_client_entry_stops_every_request(env):
     assert client.get("/whoami", headers=_h(CLIENT)).status_code == 503
 
 
-def test_a_crew_at_the_maximum_identifier_length_resolves(env):
-    client, write, *_ = env
+def test_a_crew_at_the_maximum_identifier_length_resolves(registry_env):
+    """A crew-bound credential now needs a registry row to resolve at all
+    (§2.7 rule 1), so this crew gets one — unassigned, to isolate the
+    identifier-length check this test is about from entity narrowing."""
+    client, write = registry_env
     crew = "a" * store.MAX_IDENT
+    _seed_registry_row(store.DB_PATH, crew, {"repos": []}, create_table=False)
     write({GRANTED: {"name": "g", "products": ["*"], "crew": crew}})
     ident = identity.resolve(f"Bearer {GRANTED}")
     assert ident is not None
@@ -725,3 +834,304 @@ def test_a_crew_past_the_maximum_length_is_refused(env):
     write({GRANTED: {"name": "g", "products": ["*"], "crew": over}})
     assert client.get("/whoami", headers=_h(GRANTED)).status_code == 401
     assert client.get("/whoami", headers=_h(AGENT)).status_code == 200
+
+
+# --- entity: which account group a credential belongs to (CQ·264, §2.7) ----
+#
+# Fixture slugs are synthetic (`oldmill`, `harrow`) — no real crew name.
+
+
+@pytest.fixture
+def registry_env(tmp_path, monkeypatch):
+    """The same shape `env` sets up, plus a `project_registry` table naming
+    two crews, `oldmill` (entity `acme`) and `harrow` (entity `beta`), and
+    an install record listing both entities. `identity._read_registry_
+    document` reads this table fresh through `store.connect()`."""
+    db = tmp_path / "control.db"
+    conn = sqlite3.connect(db)
+    conn.executescript("""
+        CREATE TABLE project_registry (
+            id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE,
+            entry TEXT NOT NULL, updated_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL);
+    """)
+    conn.executemany(
+        "INSERT INTO project_registry (slug, entry, updated_at, updated_by) "
+        "VALUES (?,?,?,?)",
+        [("oldmill", json.dumps({"repos": ["oldmill-app"], "entity": "acme"}),
+          "2026-11-09 00:00:00.000000", "t"),
+         ("harrow", json.dumps({"repos": ["harrow-app"], "entity": "beta"}),
+          "2026-11-09 00:00:00.000000", "t"),
+         ("unassigned", json.dumps({"repos": []}),
+          "2026-11-09 00:00:00.000000", "t")])
+    conn.commit()
+    conn.close()
+    tokens, clients = tmp_path / "api-tokens.json", tmp_path / "client-tokens.json"
+    monkeypatch.setattr(store, "DB_PATH", db)
+    monkeypatch.setattr(identity, "TOKENS", tokens)
+    monkeypatch.setattr(identity, "CLIENT_TOKENS", clients)
+    install_record = tmp_path / "install.json"
+    install_record.write_text(json.dumps({"entities": ["acme", "beta"]}))
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD", install_record)
+
+    def write(agent_entries=None, client_entries=None):
+        tokens.write_text(json.dumps({
+            AGENT: {"name": "plain", "products": ["*"]},
+            **(agent_entries or {})}))
+        clients.write_text(json.dumps({
+            CLIENT: {"name": "orient", "products": ["*"]},
+            **(client_entries or {})}))
+    write()
+    return TestClient(libapp.app), write
+
+
+def test_a_crew_credential_takes_its_crews_entity(registry_env):
+    client, write = registry_env
+    write({GRANTED: {"name": "g", "products": ["*"], "crew": "oldmill"}})
+    ident = identity.resolve(f"Bearer {GRANTED}")
+    assert ident is not None
+    assert ident.entity == "acme"
+    assert ident.products == frozenset({"oldmill", "oldmill-app"})
+
+
+def test_an_unassigned_crews_credential_has_no_entity_and_is_not_narrowed(
+        registry_env):
+    client, write = registry_env
+    write({GRANTED: {"name": "g", "products": ["*"], "crew": "unassigned"}})
+    ident = identity.resolve(f"Bearer {GRANTED}")
+    assert ident is not None
+    assert ident.entity is None
+    assert ident.products == frozenset({"*"})
+
+
+def test_a_crew_not_yet_registered_is_refused(registry_env):
+    """A registry read that succeeds but holds no row for this crew is not
+    "unassigned" — the registry never answered about this crew at all, so
+    rule 1 refuses rather than keeping the entry's un-narrowed `products`."""
+    client, write = registry_env
+    write({GRANTED: {"name": "g", "products": ["*"], "crew": "never-registered"}})
+    assert identity.resolve(f"Bearer {GRANTED}") is None
+    assert client.get("/whoami", headers=_h(GRANTED)).status_code == 401
+
+
+def test_a_crew_credential_resolves_by_the_entrys_crew_field(registry_env):
+    """A credential's `crew` names a crew, and the registry records a
+    crew's name in each entry's `crew` field — not necessarily its slug
+    (`convivy-deck`'s shape, CQ·264 round 4)."""
+    client, write = registry_env
+    _seed_registry_row(store.DB_PATH, "fixture-app",
+                       {"repos": ["fixture-app-repo"], "crew": "fixture",
+                        "entity": "acme"})
+    write({GRANTED: {"name": "g", "products": ["*"], "crew": "fixture"}})
+    ident = identity.resolve(f"Bearer {GRANTED}")
+    assert ident is not None
+    assert ident.entity == "acme"
+
+
+def test_a_crew_credential_falls_back_to_the_entrys_slug(registry_env):
+    """When no entry's `crew` field names the credential's `crew`, the
+    entry whose own slug matches is used instead — today's behaviour for
+    every entry whose `crew` field equals its slug."""
+    client, write = registry_env
+    _seed_registry_row(store.DB_PATH, "fixture-app",
+                       {"repos": ["fixture-app-repo"], "crew": "fixture",
+                        "entity": "acme"})
+    write({GRANTED: {"name": "g", "products": ["*"], "crew": "fixture-app"}})
+    ident = identity.resolve(f"Bearer {GRANTED}")
+    assert ident is not None
+    assert ident.entity == "acme"
+
+
+def test_a_crew_credential_is_refused_when_two_entries_claim_the_same_crew(
+        registry_env):
+    """Two entries both naming `crew: "fixture"` leaves no one entry to
+    resolve to — refused rather than picking one."""
+    client, write = registry_env
+    _seed_registry_row(store.DB_PATH, "fixture-app",
+                       {"repos": [], "crew": "fixture", "entity": "acme"})
+    _seed_registry_row(store.DB_PATH, "fixture-app-2",
+                       {"repos": [], "crew": "fixture", "entity": "beta"},
+                       create_table=False)
+    write({GRANTED: {"name": "g", "products": ["*"], "crew": "fixture"}})
+    assert identity.resolve(f"Bearer {GRANTED}") is None
+    assert client.get("/whoami", headers=_h(GRANTED)).status_code == 401
+
+
+def test_an_entrys_own_entity_resolves_and_narrows(registry_env):
+    client, write = registry_env
+    write({GRANTED: {"name": "g", "products": ["*"], "entity": "beta"}})
+    ident = identity.resolve(f"Bearer {GRANTED}")
+    assert ident is not None
+    assert ident.entity == "beta"
+    assert ident.products == frozenset({"harrow", "harrow-app"})
+
+
+def test_an_approved_client_may_also_name_an_entity(registry_env):
+    client, write = registry_env
+    write(client_entries={WITHHELD: {"name": "bosun", "products": ["*"],
+                                     "entity": "acme"}})
+    ident = identity.resolve(f"Bearer {WITHHELD}")
+    assert ident is not None
+    assert ident.kind == "approved_client"
+    assert ident.entity == "acme"
+    assert ident.products == frozenset({"oldmill", "oldmill-app"})
+
+
+def test_entity_and_crew_together_refuse_only_that_entry(registry_env):
+    client, write = registry_env
+    write({GRANTED: {"name": "g", "products": ["*"], "crew": "oldmill",
+                     "entity": "acme"}})
+    assert client.get("/whoami", headers=_h(GRANTED)).status_code == 401
+    assert client.get("/whoami", headers=_h(AGENT)).status_code == 200
+
+
+def test_an_entity_the_install_does_not_list_refuses_only_that_entry(
+        registry_env):
+    """§2.7 rule 2, the same 'entry alone' shape a malformed `holds_reserved`
+    already has."""
+    client, write = registry_env
+    write({GRANTED: {"name": "g", "products": ["*"], "entity": "nope"}})
+    assert client.get("/whoami", headers=_h(GRANTED)).status_code == 401
+    assert client.get("/whoami", headers=_h(AGENT)).status_code == 200
+
+
+def test_an_unlisted_entity_on_a_client_entry_stops_the_whole_client_store(
+        registry_env):
+    """Fatal to the whole client store, the same shape `_entry_holds_
+    reserved`'s own malformation already has there."""
+    client, write = registry_env
+    write(client_entries={WITHHELD: {"name": "bosun", "products": ["*"],
+                                     "entity": "nope"}})
+    assert client.get("/whoami", headers=_h(WITHHELD)).status_code == 503
+    assert client.get("/whoami", headers=_h(CLIENT)).status_code == 503
+
+
+def test_a_registry_read_oserror_refuses_a_crew_credential(
+        registry_env, monkeypatch):
+    """A crew whose registry row carries an entity (`oldmill`, `acme`) must
+    not fall back to its un-narrowed `products` when the vault cannot be
+    opened at all — it resolves to no identity, same as a 401."""
+    client, write = registry_env
+    write({GRANTED: {"name": "g", "products": ["*"], "crew": "oldmill"}})
+
+    def _raise(*a, **k):
+        raise OSError("vault locked")
+    monkeypatch.setattr(store, "connect", _raise)
+    assert identity.resolve(f"Bearer {GRANTED}") is None
+    assert client.get("/whoami", headers=_h(GRANTED)).status_code == 401
+
+
+def test_a_registry_read_sqlite_error_refuses_a_crew_credential(
+        registry_env, monkeypatch):
+    client, write = registry_env
+    write({GRANTED: {"name": "g", "products": ["*"], "crew": "oldmill"}})
+
+    def _raise(*a, **k):
+        raise sqlite3.OperationalError("database is locked")
+    monkeypatch.setattr(store, "connect", _raise)
+    assert identity.resolve(f"Bearer {GRANTED}") is None
+    assert client.get("/whoami", headers=_h(GRANTED)).status_code == 401
+
+
+def test_a_missing_registry_table_refuses_a_crew_credential(env):
+    """No `project_registry` table at all is not "unassigned" — the
+    registry has never loaded, so it cannot say what this crew's entity
+    is, and rule 1 refuses rather than keeping `products` un-narrowed."""
+    client, write, *_ = env
+    write({GRANTED: {"name": "g", "products": ["*"], "crew": "oldmill"}})
+    assert identity.resolve(f"Bearer {GRANTED}") is None
+    assert client.get("/whoami", headers=_h(GRANTED)).status_code == 401
+
+
+def test_an_empty_registry_table_refuses_a_crew_credential(tmp_path, monkeypatch):
+    """The table exists but holds no rows — `load_project_registry.py` has
+    not run against this vault yet. Still not "unassigned": the registry
+    has not actually answered for this crew."""
+    db = tmp_path / "control.db"
+    conn = sqlite3.connect(db)
+    conn.executescript("""
+        CREATE TABLE project_registry (
+            id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE,
+            entry TEXT NOT NULL, updated_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL);
+    """)
+    conn.commit()
+    conn.close()
+    tokens = tmp_path / "api-tokens.json"
+    monkeypatch.setattr(store, "DB_PATH", db)
+    monkeypatch.setattr(identity, "TOKENS", tokens)
+    monkeypatch.setattr(identity, "CLIENT_TOKENS", tmp_path / "client-tokens.json")
+    tokens.write_text(json.dumps(
+        {GRANTED: {"name": "g", "products": ["*"], "crew": "oldmill"}}))
+    assert identity.resolve(f"Bearer {GRANTED}") is None
+
+
+def test_a_missing_vault_file_refuses_a_crew_credential(tmp_path, monkeypatch):
+    """No vault database file at all at `store.DB_PATH` — the same
+    `FileNotFoundError` a fresh, never-deployed install gives. Still
+    refused rather than read as "unassigned"."""
+    tokens = tmp_path / "api-tokens.json"
+    monkeypatch.setattr(store, "DB_PATH", tmp_path / "no-such-vault.db")
+    monkeypatch.setattr(identity, "TOKENS", tokens)
+    monkeypatch.setattr(identity, "CLIENT_TOKENS", tmp_path / "client-tokens.json")
+    tokens.write_text(json.dumps(
+        {GRANTED: {"name": "g", "products": ["*"], "crew": "oldmill"}}))
+    assert identity.resolve(f"Bearer {GRANTED}") is None
+
+
+def test_an_entity_credential_narrows_to_nothing_on_a_registry_read_failure(
+        registry_env, monkeypatch):
+    """Rule 2 (the entry's own `entity`) is already resolved without the
+    registry, so a read failure narrows it to the empty set rather than
+    refusing the credential or widening it back to `products`."""
+    client, write = registry_env
+    write({GRANTED: {"name": "g", "products": ["*"], "entity": "acme"}})
+
+    def _raise(*a, **k):
+        raise OSError("vault locked")
+    monkeypatch.setattr(store, "connect", _raise)
+    ident = identity.resolve(f"Bearer {GRANTED}")
+    assert ident is not None
+    assert ident.entity == "acme"
+    assert ident.products == frozenset()
+
+
+def test_a_registry_read_failure_still_resolves_an_entity_less_client(
+        registry_env, monkeypatch):
+    """Rule 3 (no `crew`, no `entity`) never reads the registry at all, so
+    an entity-less approved client is unaffected by the vault being
+    unreadable."""
+    client, write = registry_env
+
+    def _raise(*a, **k):
+        raise OSError("vault locked")
+    monkeypatch.setattr(store, "connect", _raise)
+    ident = identity.resolve(f"Bearer {CLIENT}")
+    assert ident is not None
+    assert ident.kind == "approved_client"
+    assert ident.entity is None
+    assert ident.products == frozenset({"*"})
+
+
+def test_an_intersected_scope_keeps_only_the_entitys_own_names(registry_env):
+    client, write = registry_env
+    write({GRANTED: {"name": "g", "products": ["oldmill", "harrow"],
+                     "entity": "acme"}})
+    ident = identity.resolve(f"Bearer {GRANTED}")
+    assert ident is not None
+    assert ident.products == frozenset({"oldmill"})
+
+
+def test_whoami_products_is_the_entrys_own_list_not_the_narrowed_scope(
+        registry_env):
+    client, write = registry_env
+    write({GRANTED: {"name": "g", "products": ["*"], "entity": "acme"}})
+    body = client.get("/whoami", headers=_h(GRANTED)).json()
+    assert body["entity"] == "acme"
+    assert body["products"] == ["*"]
+
+
+def test_whoami_entity_is_null_with_no_entity(registry_env):
+    client, write = registry_env
+    body = client.get("/whoami", headers=_h(AGENT)).json()
+    assert body["entity"] is None

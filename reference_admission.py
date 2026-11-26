@@ -118,7 +118,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 import projects
 
@@ -615,4 +615,88 @@ def check_checkout(doc_id: str, *, held_by: str | None, owner: str) -> list[str]
         # gets here could read the checkout through the status route anyway.
         return [f"{doc_id} is checked out to {held_by}, not {owner}"]
     return []
+
+
+# `evaluate` is the whole of `POST /reference/admission`'s answer
+# (`app.check_reference_admission`'s own body, factored out so it can be
+# called IN-PROCESS too — platform/contracts/library-protocol §2.2's
+# person-save route asks this same question, with `owner`, `path` and
+# `create` already known rather than parsed off an HTTP body, and with no
+# `reference.read`/`reference.admit` gate to clear, since that route is the
+# trusted party taking the checkout and building the commit itself rather
+# than an arbitrary caller asking about a document it may not otherwise see.
+#
+# **`index_lookup` and `live_checkout_holder` are callables, not a database
+# connection**, so this module keeps the property its own docstring claims:
+# no dependency on `store` or `lease`, which `reference.py`/`reference_
+# checkout.py` need and which refuse to resolve a database unless one is
+# named. `app._index_rows_for` and `app._live_checkout_holder` are what the
+# HTTP route passes; a test or the person-save route passes its own.
+def evaluate(frontmatter, *, owner: str, path: str | None, create: bool,
+             catalogue: ProjectCatalogue | None, roster: frozenset[str] | None,
+             operator_marker: str | None, profile_bound: bool,
+             max_doc_id: int,
+             index_lookup: Callable[[str, str], tuple[str | None, bool] | None],
+             live_checkout_holder: Callable[[str], str | None],
+             marker_errors: list[str] = ()) -> dict:
+    """`{may_land, errors, clauses_checked, clauses_refused, clauses_waived}`
+    — `validate_frontmatter`'s clause plus the checkout/path-binding clause,
+    exactly as `check_reference_admission` computes them.
+
+    `index_lookup(doc_id, path)` is `app._index_rows_for`'s contract:
+    `(id indexed at path, or None; whether doc_id is indexed)`, or `None`
+    when the index cannot be read. `live_checkout_holder(doc_id)` is `app.
+    _live_checkout_holder`'s contract: the live, undead checkout's holder,
+    or `None`. `profile_bound` is `ident.profile is not None` — whether the
+    caller's token is bound to one dispatch profile, which narrows the
+    path-binding clause the same way the route's own check does.
+    `marker_errors` is `app._operator_marker_for`'s own error list (an
+    unreadable operator marker when `binds_agents` needs one) — folded into
+    the frontmatter clause's errors BEFORE `refused` is decided, matching
+    `check_reference_admission`'s own `errors = validate_frontmatter(...) +
+    marker_errors` ordering.
+    """
+    errors = validate_frontmatter(
+        frontmatter, catalogue, roster, operator_marker) + list(marker_errors)
+    checked = [CLAUSE_FRONTMATTER]
+    refused = [CLAUSE_FRONTMATTER] if errors else []
+    waived: list[str] = []
+
+    doc_id = frontmatter.get("id") if isinstance(frontmatter, dict) else None
+    if isinstance(doc_id, str) and doc_id.strip():
+        doc_id = doc_id.strip()[:max_doc_id]
+        target_id, waive, bind_error = doc_id, False, None
+        if path is not None:
+            found = index_lookup(doc_id, path)
+            if found is None:
+                bind_error = (f"the knowledge index could not be read to bind "
+                              f"{path} to its document; retry")
+            else:
+                id_at_path, id_indexed = found
+                if profile_bound:
+                    if id_at_path != doc_id:
+                        bind_error = f"{path} is not indexed as {doc_id}"
+                elif id_at_path is not None:
+                    target_id = id_at_path
+                elif not id_indexed and create:
+                    waive = True
+        held_by = live_checkout_holder(target_id)
+        if waive and held_by is None:
+            waived.append(CLAUSE_CHECKOUT)
+        else:
+            checked.append(CLAUSE_CHECKOUT)
+            if bind_error is not None:
+                clause_errors = [bind_error]
+            elif target_id != doc_id:
+                clause_errors = [
+                    f"{path} is the indexed document {target_id}, but the "
+                    f"frontmatter names {doc_id}"]
+            else:
+                clause_errors = check_checkout(doc_id, held_by=held_by, owner=owner)
+            if clause_errors:
+                refused.append(CLAUSE_CHECKOUT)
+                errors = errors + clause_errors
+    return {"may_land": not errors, "errors": errors,
+            "clauses_checked": checked, "clauses_refused": refused,
+            "clauses_waived": waived}
 

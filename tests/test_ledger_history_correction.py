@@ -84,7 +84,7 @@ def _seed_posted(product, run_id, *, day, lane, usd, agent="reviewer",
     directly through `store.record_spend`, the same function this
     script's own backfill path uses."""
     ledger = store.ensure_live_ledger("project", product)
-    _idempotent, entry, _crossed = store.record_spend({
+    _idempotent, entry, _crossed, _cards_revoked = store.record_spend({
         "ledger_id": ledger["id"], "day": day,
         "usd_micro": backfill._usd_micro(usd), "source": "agentctl",
         "lane": lane, "product": product, "reported_by": "bosun-batch",
@@ -281,7 +281,7 @@ def test_a_later_bare_run_id_post_replays_the_voided_original_without_moving_a_t
 
     # The Bosun's own sweeper, or anything else, posting again under the
     # bare run_id after this script's correction has landed.
-    idempotent, replay, crossed = store.record_spend({
+    idempotent, replay, crossed, _cards_revoked = store.record_spend({
         "ledger_id": ledger["id"], "day": "2026-10-08",
         "usd_micro": backfill._usd_micro(6.0), "source": "agentctl",
         "lane": "subscription", "product": "fennick",

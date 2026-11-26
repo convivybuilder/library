@@ -72,9 +72,16 @@ LEASE_OVERRIDDEN = "overridden"
 # apart from `released` so a sweep's hundreds of them do not read as holders
 # handing work back.
 LEASE_WRITTEN = "written"
+# `POST /items/{id}/merge-reconcile` ends the lease taken for the item it
+# closes (library-protocol §6.9), whoever holds it and whatever crew it is
+# recorded under. Kept apart from `resolved` because that route's own
+# `_hold_for_write` discipline — the live lease must be the caller's own or
+# dead — does not apply here, and a reader of `issue_leases` should be able
+# to tell the two endings apart.
+LEASE_MERGED = "merged"
 LEASE_RELEASE_REASONS = frozenset({LEASE_RELEASED, LEASE_RESOLVED,
                                    LEASE_RECLAIMED, LEASE_OVERRIDDEN,
-                                   LEASE_WRITTEN})
+                                   LEASE_WRITTEN, LEASE_MERGED})
 
 TUNABLES = Path(os.environ.get(
     "ORIENT_LEASE_TUNABLES",
@@ -1158,10 +1165,15 @@ def refusal_dict(row, *, blocker_visible: bool = False) -> dict:
     sibling. Neither `blocks_by` nor `blocking_root_id` can say which, because
     a leaf leases its parent. Null on a row recorded before the column existed
     whose lease is gone.
+
+    **`at` IS SERVED THROUGH `store._iso`, AS `lease_dict`'S TIMESTAMPS ARE**
+    (CQ·286). The column holds naive UTC text, and this route served it raw
+    until 2026-11-20, so a client comparing it with an offset-aware datetime
+    raised TypeError: the Bosun's Keel churn reading did.
     """
     out = {
         "id": row["id"],
-        "at": row["at"],
+        "at": store._iso(row["at"]),
         "requested_item_id": row["requested_item_id"],
         "product": row["product"],
         "requester": row["requester"],

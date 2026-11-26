@@ -96,12 +96,15 @@ def extended_key_usage_oids(der: bytes) -> set[bytes]:
     `extKeyUsage` extension, or an empty set if the certificate carries no
     such extension.
 
-    **A minimal DER walk, not the `cryptography` package** — that library is
-    not a dependency of this service (`tests/tls_ca.py`'s own docstring: not
-    even the test fixtures use it), and adding one for this alone is a
-    dependency change out of scope for a refusal check. `getpeercert()`
-    parses everything else this service reads from a certificate without
-    one; this walks the one field it omits — `Certificate ::= SEQUENCE {
+    **A minimal DER walk, not the `cryptography` package** — `cryptography`
+    is now a dependency of this service (`person_save.py`'s own signing-
+    certificate verification, platform/contracts/library-protocol §2.2),
+    but the machine-certificate path this module walks is a different
+    extension read on a different hot path (every mutual-TLS request,
+    platform/decisions/0066), and changing it to match is out of scope for
+    this one. `getpeercert()` parses everything else this service reads
+    from a certificate without one; this walks the one field it omits —
+    `Certificate ::= SEQUENCE {
     tbsCertificate, ... }`, `tbsCertificate`'s children scanned for the `[3]`
     extensions field, each `Extension ::= SEQUENCE { extnID, critical
     OPTIONAL, extnValue OCTET STRING }` scanned for `id-ce-extKeyUsage`, and
@@ -218,9 +221,11 @@ def not_after_utc(der: bytes) -> _dt.datetime:
     timezone-aware UTC datetime.
 
     **The same minimal DER walk `extended_key_usage_oids` uses, for the same
-    reason** — `cryptography` is not a dependency of this service, and
-    `getpeercert()` has no local-file counterpart that parses this field
-    without a live handshake. `tbsCertificate`'s children in RFC 5280's fixed
+    reason** — this module's machine-certificate path stays off
+    `cryptography` even though `person_save.py` now depends on it for a
+    different certificate class — and `getpeercert()` has no local-file
+    counterpart that parses this field without a live handshake.
+    `tbsCertificate`'s children in RFC 5280's fixed
     order are `version [0] OPTIONAL`, `serialNumber`, `signature`, `issuer`,
     `validity`, `subject`, ... — the optional EXPLICIT `[0]` is stripped when
     present (every certificate this design mints is X.509v3 and carries it,

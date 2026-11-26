@@ -171,14 +171,168 @@ jobs:
           /srv/library-ci/.venv/bin/pip install --require-hashes --only-binary :all: -r requirements.lock
       - name: ruff
         run: ruff check .
-      - name: pytest
+      # The test-selection pilot (the operator's ruling, 2026-11-07, relayed by the
+      # Steward; two weeks, ending with a report of CI time saved per pull
+      # request and of any break only the main run caught).
+      # pytest-testmon picks which tests a PR's change can affect; its data
+      # comes from the fullest, freshest run on main, carried between runner
+      # VMs (each destroyed after its job) through actions/cache rather than
+      # through this repo. The exact main commit's key almost never matches
+      # a PR's own cache key, so restore-keys' prefix match is what actually
+      # finds it — it returns the newest entry with that prefix.
+      - name: restore testmon data from main
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: .testmondata
+          key: testmon-main-${{ github.sha }}
+          restore-keys: |
+            testmon-main-
+      # testmon's own coverage only traces files under this repo
+      # (testmon_core.py's setup_coverage omits sysconfig's lib paths), so a
+      # dependency bump's effect lives entirely in site-packages, invisible
+      # to it, confirmed by reading that source. pytest.ini
+      # isn't a traced file either: touching it while leaving every test's
+      # own bytecode untouched left pytest-testmon selecting zero tests,
+      # confirmed locally by editing it and rerunning with restored data.
+      # requirements-dev.txt carries testmon itself, so a version bump there
+      # has the same blind spot. conftest.py's own coverage trace already
+      # catches a change to it for testmon's PURPOSES here (every test
+      # imports it, confirmed the same local way) — it is in
+      # ALWAYS_RUN_EVERYTHING anyway, so this step and the subprocess_untraced
+      # selection below share one list, in scripts/select_subprocess_untraced.py,
+      # rather than each keeping its own that can drift from the other.
+      # tests/subprocess_untraced.txt is listed for the same reason: an edit
+      # to a file's own mapping is exactly the kind of change the mapping
+      # itself cannot be trusted to select for.
+      - name: a dependency or pytest config change outruns testmon's own data
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git diff --name-only "$BASE_SHA" HEAD > "$RUNNER_TEMP/changed-files.txt"
+          if hits=$(python scripts/select_subprocess_untraced.py --check-always-run-everything \
+              --changed-files-from "$RUNNER_TEMP/changed-files.txt"); then
+            echo "::notice::$(echo "$hits" | tr '\n' ' ')changed, and testmon has no dependency data for that; running the full suite instead of a selection."
+            rm -f .testmondata
+          fi
+      # scripts/select_subprocess_untraced.py reads tests/subprocess_untraced.txt's
+      # own per-file paths (its header says how to add one) against the same
+      # changed-files list above, and decides which of those files this PR's
+      # diff needs to run — testmon's recorded coverage of a file on that
+      # list is never consulted (the --ignore below excludes every one of
+      # them from the selected step, unconditionally, so none is collected,
+      # and so run, twice), so this is the only thing that can select one.
+      - name: select which subprocess_untraced files this change touches
+        if: github.event_name == 'pull_request'
+        run: |
+          python scripts/select_subprocess_untraced.py \
+            --changed-files-from "$RUNNER_TEMP/changed-files.txt" \
+            --format paths > "$RUNNER_TEMP/subprocess-selected.txt"
+          python scripts/select_subprocess_untraced.py \
+            --changed-files-from "$RUNNER_TEMP/changed-files.txt" \
+            --format markdown >> "$GITHUB_STEP_SUMMARY"
+      # --testmon-nocollect selects from the restored data without writing
+      # to it, which is the arrangement -n 4 allows (below); it runs every
+      # test when .testmondata is missing (no data saved yet, an expired
+      # cache, or the guard above dropped it for a dependency change),
+      # verified locally the same way. Every file in
+      # tests/subprocess_untraced.txt is excluded from THIS invocation
+      # unconditionally — the selection step above, not testmon, decides
+      # whether each one runs, in the second invocation below.
+      # test_serve_guard.py, also on that list, is excluded from both: it
+      # already always runs in its own step below, from the one checkout
+      # its ACL cases accept.
+      - name: pytest (pull request — testmon's selection, plus every test coverage can't trace)
+        if: github.event_name == 'pull_request'
         env:
           KNOWLEDGE_ROOT: ${{ github.workspace }}/knowledge
-        # test_serve_guard.py runs in its own step below, from the staged
-        # checkout the guard accepts — excluded here so it isn't collected
-        # (and silently skipped) a second time from this one, which it does.
-        # Four workers on the job VM's 4 vCPUs. test_serve_guard.py stays serial below.
-        run: python -m pytest -q -rs -n 4 --ignore=tests/test_serve_guard.py
+        run: |
+          blind=$(grep -v '^#' tests/subprocess_untraced.txt | grep -v '^[[:space:]]*$' | cut -f1)
+          ignore_blind=$(echo "$blind" | sed 's#^#--ignore=tests/#')
+          blind_paths=$(grep -vx 'test_serve_guard.py' "$RUNNER_TEMP/subprocess-selected.txt" | sed 's#^#tests/#')
+
+          collected=$(python -m pytest --collect-only -q --ignore=tests/test_serve_guard.py \
+            | tail -1 | grep -oE '^[0-9]+')
+
+          # Both invocations must run, and the summary below must be written,
+          # whichever fails first — the job's own exit code at the bottom is
+          # what still fails the PR on a real test failure.
+          set +e
+          t0=$(date +%s)
+          python -m pytest -q -rs -n 4 --testmon --testmon-nocollect \
+            --ignore=tests/test_serve_guard.py $ignore_blind \
+            --junitxml=pytest-selected-report.xml
+          selected_rc=$?
+          if [ -n "$blind_paths" ]; then
+            python -m pytest -q -rs -n 4 $blind_paths \
+              --junitxml=pytest-blind-report.xml
+            blind_rc=$?
+            blind_ran=$(grep -o 'tests="[0-9]*"' pytest-blind-report.xml | head -1 | grep -oE '[0-9]+')
+          else
+            blind_rc=0
+            blind_ran=0
+          fi
+          t1=$(date +%s)
+          set -e
+
+          selected_ran=$(grep -o 'tests="[0-9]*"' pytest-selected-report.xml | head -1 | grep -oE '[0-9]+')
+          {
+            echo "### pytest (pull request)"
+            echo "ran $((selected_ran + blind_ran)) of $collected tests collected, in $((t1 - t0))s"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          [ "$selected_rc" -eq 0 ] && [ "$blind_rc" -eq 0 ]
+      # Push to main always runs the whole suite, as before the pilot — and
+      # also writes the .testmondata every pull request's selection reads.
+      # Recording under -n 4 crashes testmon (verified locally: an
+      # INTERNALERROR from testmon/testmon_core.py's get_file, reading an
+      # xdist worker's report, every time), so this keeps the main run's
+      # data complete at the cost of running it on one core instead of the
+      # job VM's four.
+      #
+      # The files on tests/subprocess_untraced.txt run here without
+      # --testmon: the pull-request step above never consults testmon's
+      # recorded coverage for any of them (they are --ignore'd from its
+      # --testmon-nocollect invocation unconditionally), and recording
+      # through bin/library-deploy-watch, an extensionless script
+      # tests/test_library_deploy_watch.py loads by path, crashes testmon
+      # 2.3.0's get_file. They run with -n 4 in a second invocation instead.
+      - name: pytest (push to main — full suite, records testmon data for pull requests)
+        if: github.event_name == 'push'
+        env:
+          KNOWLEDGE_ROOT: ${{ github.workspace }}/knowledge
+        run: |
+          blind=$(grep -v '^#' tests/subprocess_untraced.txt | grep -v '^[[:space:]]*$' | cut -f1)
+          ignore_blind=$(echo "$blind" | sed 's#^#--ignore=tests/#')
+          blind_paths=$(echo "$blind" | grep -vx 'test_serve_guard.py' | sed 's#^#tests/#')
+
+          set +e
+          t0=$(date +%s)
+          python -m pytest -q -rs --testmon --ignore=tests/test_serve_guard.py $ignore_blind \
+            --junitxml=pytest-main-report.xml
+          rc=$?
+          python -m pytest -q -rs -n 4 $blind_paths \
+            --junitxml=pytest-blind-report.xml
+          blind_rc=$?
+          t1=$(date +%s)
+          set -e
+
+          main_ran=$(grep -o 'tests="[0-9]*"' pytest-main-report.xml | head -1 | grep -oE '[0-9]+')
+          blind_ran=$(grep -o 'tests="[0-9]*"' pytest-blind-report.xml | head -1 | grep -oE '[0-9]+')
+          ran=$((main_ran + blind_ran))
+          {
+            echo "### pytest (push to main, full suite)"
+            echo "ran $ran of $ran tests collected, in $((t1 - t0))s"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          [ "$rc" -eq 0 ] && [ "$blind_rc" -eq 0 ]
+      - name: save testmon data for pull requests
+        if: github.event_name == 'push'
+        uses: actions/cache/save@v4
+        with:
+          path: .testmondata
+          key: testmon-main-${{ github.sha }}
       - name: pytest (serve guard, linux, required)
         env:
           SERVE_GUARD_REQUIRED: "1"

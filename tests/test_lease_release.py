@@ -58,7 +58,9 @@ def client(tmp_path, monkeypatch, ledger_tables):
             parent_id TEXT, topics TEXT, maturity TEXT, specification TEXT,
             definition_of_done TEXT, prerequisites TEXT,
             model_choice TEXT, model_reason TEXT, model_set_by_client TEXT,
-            model_acting_human TEXT, model_set_at TEXT, found_during TEXT, item_key TEXT, short_description TEXT);
+            model_acting_human TEXT, model_set_at TEXT,
+            model_signing_certificate_sha256 TEXT,
+            found_during TEXT, item_key TEXT, short_description TEXT);
         CREATE TABLE issue_item_key_counters (
             scope_kind TEXT, scope_id TEXT, next_value INTEGER,
             PRIMARY KEY (scope_kind, scope_id));
@@ -75,7 +77,8 @@ def client(tmp_path, monkeypatch, ledger_tables):
             blocking_root_id TEXT, blocking_holder TEXT, blocks_by TEXT, blocking_taken_for TEXT);
         CREATE TABLE call_slips (
             id TEXT PRIMARY KEY, item_id TEXT, product TEXT, claim_owner_label TEXT,
-            issued_at TEXT, expires_at TEXT, grant_json TEXT, crew TEXT);
+            issued_at TEXT, expires_at TEXT, grant_json TEXT, crew TEXT,
+            entity TEXT);
     """)
     # **`claimed_at` IS SET ON EVERY CLAIMED ROW, and its absence was hiding a
     # bug** (reviewer, PR #20). Both `claim_status` and `claim_statuses`
@@ -677,8 +680,15 @@ def test_a_release_that_races_a_concurrent_resolve_is_serialized(client,
     unconditioned write clobbers it. After the fix (`BEGIN IMMEDIATE` before
     release's read), release already holds the write lock by the time it
     reaches this pause, so resolve's write instead blocks until release
-    finishes and then correctly loses its own compare-and-swap against the
-    state release just wrote.
+    finishes.
+
+    **Resolve now lands rather than losing its compare-and-swap (CQ·260).**
+    It re-reads the item under its own write lock, the same re-check
+    `/merge-reconcile`'s round-4 fix gave `/merge-reconcile`, rather than
+    comparing against the stale `claimed` it read before either side took a
+    lock; by the time it takes the lock release has already committed
+    `open`, and resolving an open item is ordinary. Both writes land, in
+    series.
     """
     import threading
     import time
@@ -722,9 +732,7 @@ def test_a_release_that_races_a_concurrent_resolve_is_serialized(client,
     assert set(results) == {"release", "resolve"}, (
         "a request died before reaching the race seam")
     assert results["release"].status_code == 200, results["release"].json()
-    assert results["resolve"].status_code == 409, results["resolve"].json()
-    assert results["resolve"].json()["error"] == (
-        "the item is no longer claimed; it is now open")
+    assert results["resolve"].status_code == 200, results["resolve"].json()
 
     conn = sqlite3.connect(store.DB_PATH)
     conn.row_factory = sqlite3.Row
@@ -733,6 +741,7 @@ def test_a_release_that_races_a_concurrent_resolve_is_serialized(client,
     events = conn.execute("SELECT from_state, to_state FROM issue_events "
                           "WHERE item_id='lone_v'").fetchall()
     conn.close()
-    assert row["state"] == "open" and row["claimed_by"] is None
+    assert row["state"] == "fixed" and row["claimed_by"] is None
     assert [(e["from_state"], e["to_state"]) for e in events] == [
-        ("claimed", "open")], "resolve's write landed too"
+        ("claimed", "open"), ("open", "fixed")], (
+        "release's and resolve's writes should both have landed, in series")

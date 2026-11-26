@@ -76,13 +76,26 @@ def client(tmp_path, monkeypatch, vector_index, ledger_tables):
             blocking_root_id TEXT, blocking_holder TEXT, blocks_by TEXT, blocking_taken_for TEXT);
         CREATE TABLE call_slips (
             id TEXT PRIMARY KEY, item_id TEXT, product TEXT, claim_owner_label TEXT,
-            issued_at TEXT, expires_at TEXT, grant_json TEXT, crew TEXT);
+            issued_at TEXT, expires_at TEXT, grant_json TEXT, crew TEXT,
+            entity TEXT);
         CREATE TABLE issue_comments (
             id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT, actor TEXT,
             kind TEXT, body TEXT, run_id TEXT, at TEXT);
         CREATE TABLE corrections_queues (
             id TEXT PRIMARY KEY, product TEXT UNIQUE, created_at TEXT);
+        CREATE TABLE project_registry (
+            id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE,
+            entry TEXT NOT NULL, updated_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL);
     """)
+    # A crew-bound credential now needs a registry row to resolve at all
+    # (§2.7 rule 1) — unassigned (no `entity`), so these two crews narrow
+    # exactly as before this change.
+    conn.executemany(
+        "INSERT INTO project_registry (slug, entry, updated_at, updated_by) "
+        "VALUES (?,?,?,?)",
+        [("crew-alpha", json.dumps({"repos": []}), _ts(), "t"),
+         ("crew-bravo", json.dumps({"repos": []}), _ts(), "t")])
     # An epic with two children, for the checkout/claim cases — a second
     # child under the same held epic is what makes those routes reachable at
     # all: the item itself stays `open`, the epic's own lease is what a

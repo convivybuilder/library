@@ -44,7 +44,10 @@
 #       checks a different branch out for the operator. A fetch failure also
 #       names refs/stash and its removal command when that ref exists (the
 #       2026-10-08 incident, below), the same hint install-library's own
-#       fetches already print.
+#       fetches already print. The fetch itself goes through `agentctl git`
+#       (a minted, read-only GitHub token) when origin resolves to a
+#       github.com repository — see AGENTCTL below — never the ambient ssh
+#       key or a `gh` login this machine does not have.
 #   (b) Refuses unless local main (refs/heads/main) now equals origin/main
 #       (refs/remotes/origin/main) exactly, read by those fully-qualified
 #       refs — never a bare "main", which a stray tag of that name would let
@@ -142,6 +145,20 @@ REAL_INSTALL_LIBRARY_RESOLVED="$(_resolve_symlinks "$REAL_INSTALL_LIBRARY")"
 # _refuse_unsafe_install_library_redirect — which is what keeps this seam
 # from ever reaching the real installer from under a test.
 INSTALL_LIBRARY_BIN="${LIBRARY_INSTALL_TEST_INSTALL_LIBRARY:-$REAL_INSTALL_LIBRARY}"
+
+# Builder is moving every checkout's origin from ssh to https, and the
+# machine's own GitHub ssh key is going away once that lands — this machine then has
+# no ambient credential a bare `git fetch` against a github.com origin can
+# use (no ssh key, no `gh auth login`). `agentctl git -R <owner>/<repo>
+# <git args>` mints a short-lived, read-only GitHub App token scoped to one
+# repository and runs the git call under it, so the fetch below stops
+# depending on either. Found by an absolute path under this user's own
+# ~/.local/bin, since launchd's own PATH is minimal — LIBRARY_INSTALL_TEST_
+# AGENTCTL is a test-only override, never set in a real run. A deliberate
+# copy of bin/install-library's and bin/library-deploy-watch's own identical
+# constant and functions below, not a shared one — see _plist_env_value's
+# comment above on why the three scripts stay independent.
+AGENTCTL="${LIBRARY_INSTALL_TEST_AGENTCTL:-$HOME/.local/bin/agentctl}"
 
 say() { printf '\033[1;34m▸\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!\033[0m %s\n' "$*" >&2; }
@@ -346,6 +363,50 @@ _stash_hint_on_fetch_failure() {
   fi
 }
 
+# Prints "owner/repo" and returns 0 when $1 is a github.com remote URL
+# (https or the git@ scp form) naming exactly one owner and one
+# repo; prints nothing and returns 1 for anything else — a different host,
+# a local path, or the file:// URL every test fixture's own "origin" uses,
+# which must keep fetching through plain git. A deliberate copy of
+# bin/install-library's and bin/library-deploy-watch's own function of the
+# same purpose, not a shared one — see AGENTCTL's own comment above.
+_github_owner_repo() {
+  case "$1" in
+    https://github.com/*) rest="${1#https://github.com/}" ;;
+    git@github.com:*) rest="${1#git@github.com:}" ;;
+    *) return 1 ;;
+  esac
+  rest="${rest%/}"
+  rest="${rest%.git}"
+  case "$rest" in
+    */*/*|'') return 1 ;;
+  esac
+  case "$rest" in
+    */*) ;;
+    *) return 1 ;;
+  esac
+  printf '%s\n' "$rest"
+}
+
+# Fetches $1's own "origin" through agentctl's minted read token when
+# origin resolves to a github.com repository, or plain `git fetch`
+# otherwise. Never falls back to an ambient credential on a failed mint or
+# a missing $AGENTCTL: both fail this fetch exactly as a failed fetch fails
+# today, through the same nonzero exit the caller already checks.
+# `agentctl git` takes git's own arguments after the slug and refuses `-C`
+# ("unrecognized arguments: -C", checked 2026-11-23), so it runs from
+# inside $1 in a subshell, which leaves this script's own working
+# directory alone.
+_fetch_origin() {
+  origin_url="$(git -C "$1" remote get-url origin 2>/dev/null)" || origin_url=""
+  owner_repo="$(_github_owner_repo "$origin_url")" || owner_repo=""
+  if [ -n "$owner_repo" ]; then
+    ( cd "$1" && "$AGENTCTL" git -R "$owner_repo" fetch --quiet origin )
+  else
+    git -C "$1" fetch --quiet origin
+  fi
+}
+
 _refuse_unsafe_install_library_redirect() {
   redirect="$1"
   [ -e "$redirect" ] || _refuse "LIBRARY_INSTALL_TEST_INSTALL_LIBRARY ($redirect) does not exist."
@@ -394,7 +455,7 @@ main() {
     esac
     _refuse "$REPO has '$BRANCH_DISPLAY' checked out, not main — checkout main yourself, then re-run."
   fi
-  git -C "$REPO" fetch --quiet origin || {
+  _fetch_origin "$REPO" || {
     echo "library-install: could not fetch origin." >&2
     _stash_hint_on_fetch_failure
     exit 1

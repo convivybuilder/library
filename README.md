@@ -64,8 +64,13 @@ at mode 0600 from creation, rather than printing it — redirecting stdout with 
 the file at the shell's umask (usually 0644, world-readable) until a later chmod runs.
 
 Orient needs one credential from each file, the worked example above: `library-token` (`agent`) for
-`agentctl` and Orient's own tooling, and `library-client-token` (`approved_client`) for the
-human-reserved calls Orient's control surface makes on a verified administrator's behalf.
+Orient's own tooling, and `library-client-token` (`approved_client`) for the human-reserved calls
+Orient's control surface makes on a verified administrator's behalf. `agentctl` presents
+`agent-platform-token`. Until an install runs the migration that gives Orient its own account,
+`agentctl crew doctor` falls back to `library-token` when it has neither `AGENT_SIGNAL_TOKEN` nor an
+`agent-platform-token` file. After it, `library-token` sits in Orient's account where `agents`
+cannot read it, so that fallback finds nothing, and the fix for a failing `crew doctor` is
+delivering `agent-platform-token` (shipwright/specs/orient-account-reads-and-runs).
 
 ## The protocol
 

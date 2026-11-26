@@ -389,6 +389,12 @@ def test_a_reconcile_that_races_a_concurrent_resolve_is_serialized(client,
     only after its own read; pausing there and firing `/resolve` at the same
     item proves the write lock this route takes protects the whole
     read-decide-write sequence, not just the final UPDATE.
+
+    Either side may win the lock, so both outcomes are checked. When reconcile
+    wins, resolve no longer loses: it re-reads the item under its own write
+    lock (CQ·260, the same re-check `/merge-reconcile`'s round-4 fix gave
+    `/merge-reconcile`) and succeeds from that fresh `open` row rather than
+    comparing against the stale `pr-open` it read before either took the lock.
     """
     import threading
     import time
@@ -429,17 +435,22 @@ def test_a_reconcile_that_races_a_concurrent_resolve_is_serialized(client,
     resolve_thread.join(timeout=20)
 
     assert set(results) == {"reconcile", "resolve"}
-    codes = sorted(r.status_code for r in results.values())
-    assert codes == [200, 409], {k: v.json() for k, v in results.items()}
-
     row = _item("task_a")
     events = _events("task_a")
-    assert len(events) == 1, "both writers landed a transition"
     if results["reconcile"].status_code == 200:
-        assert row["state"] == "open"
-        assert results["resolve"].json()["error"] == (
-            "the item is no longer pr-open; it is now open")
+        # Reconcile wins the lock first and lands pr-open -> open. `/resolve`
+        # (CQ·260) re-reads the item under its own write lock rather than
+        # trusting the stale pr-open it read before either took the lock, so
+        # it sees that fresh `open` row and succeeds from it instead of
+        # losing a compare-and-swap against it.
+        assert results["resolve"].status_code == 200, results["resolve"].json()
+        assert row["state"] == "fixed"
+        assert [(e[1], e[2]) for e in events] == [
+            ("pr-open", "open"), ("open", "fixed")]
     else:
+        assert results["reconcile"].status_code == 409, results["reconcile"].json()
+        assert results["resolve"].status_code == 200, results["resolve"].json()
+        assert len(events) == 1, "both writers landed a transition"
         assert row["state"] == "fixed"
         assert results["reconcile"].json()["error"] == (
             "the item is no longer pr-open; it is now fixed")

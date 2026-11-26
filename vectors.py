@@ -283,12 +283,24 @@ EMBEDDED_SIGNAL_KINDS = frozenset({
 # filed alongside this change in convivy/knowledge#1164 but not yet merged —
 # it is added here on the strength of the same filter-not-text reasoning the
 # rest of this set already documents, matching `test-result`'s own entry.
+#
+# `cost-report`, `security-report`, `warrant-report` and `activity-outcomes`
+# are the Bosun's report memories (product `platform`, one per job run, the
+# whole report in a blob), named in library/decisions/0001 by
+# convivy/knowledge#1223. Each is read by job and time, never by its text.
+#
+# `deploy_success` (CQ·271) is one record per confirmed deploy, posted by
+# every deploy owner in the shape the App Kit set (its CQ·27), and read by
+# product, component and time for Orient's project sites (E28). It needs its
+# own amendment to library/decisions/0001, filed alongside this change.
 KEPT_NOT_EMBEDDED_SIGNAL_KINDS = frozenset({
     "pr_state", "ci_workflow_run", "model_resolution", "changelog",
-    "alert", "ops-alert", "deploy_failure", "capability-restored",
+    "alert", "ops-alert", "deploy_failure", "deploy_success",
+    "capability-restored",
     "session-follow-leak-recovered", "test-result", "code_coverage",
     "review_verdict", "review_comment", "review-completed",
     "notification", "deletion-record",
+    "cost-report", "security-report", "warrant-report", "activity-outcomes",
 })
 
 # **THE KINDS THE RETENTION DECISION DISCARDS** — that document's own
@@ -298,6 +310,23 @@ KEPT_NOT_EMBEDDED_SIGNAL_KINDS = frozenset({
 # copy, so on today's data it removes nothing and a later revision of the
 # decision needs no change here.
 DISCARDED_SIGNAL_KINDS = frozenset()
+
+# **THE KINDS THE RETENTION DECISION THINS** — library/decisions/0001's
+# Thinned section, added by convivy/knowledge#1228 (the operator's ruling of
+# 2026-11-07, Slate ask a-6d1fx6): a thinned kind is kept whole for a grace
+# period after ingest, then at most one report per ISO week (Monday 00:00
+# UTC to the next Monday) survives — the week's first report ingested.
+# `discard_sweep.py` imports this rather than keeping its own copy. Mapping
+# kind -> grace period in hours, so a kind thinned on a different grace
+# period is a row here, not new code; every entry's bucket is the ISO week,
+# the only shape the decision has described so far. A thinned kind is still
+# a kept kind (it belongs to `EMBEDDED_SIGNAL_KINDS` or `KEPT_NOT_
+# EMBEDDED_SIGNAL_KINDS` too) — thinning drops most of a kind's copies,
+# discarding drops all of them, and a kind cannot be both at once
+# (`tests/test_discard_sweep.py`'s disjointness check).
+THINNED_KINDS: dict[str, float] = {
+    "activity-outcomes": 48,  # grace period, in hours
+}
 
 # **HOW LONG EACH KIND STAYS HOT, IN DAYS, BEFORE `cold_tier.py` MOVES IT** —
 # library/decisions/0001-what-the-archives-keep-embed-and-move-cold's own
@@ -315,10 +344,18 @@ HOT_WINDOW_DAYS: dict[str, int | None] = {
     "alert": 90,
     "ops-alert": 90,
     "deploy_failure": 90,
+    # `GET /signals` pages across both tiers, so Orient's newest-per-
+    # component read finds a cold record too; the same window as
+    # `deploy_failure`, its counterpart.
+    "deploy_success": 90,
     "capability-restored": 90,
     "session-follow-leak-recovered": 90,
     "test-result": 90,
     "code_coverage": 90,
+    "security-report": 90,
+    "warrant-report": 90,
+    "cost-report": 30,
+    "activity-outcomes": 2,
     # Must stay after the 180 spread above, which now covers this kind too:
     # the later key is the one that wins. Pinned by test_cold_tier.py.
     "transcript-turn": 30,
@@ -336,6 +373,107 @@ HOT_WINDOW_DAYS: dict[str, int | None] = {
 # they wait for a rule changes one constant (plan's "Where the item is
 # wrong" §6).
 DEFAULT_HOT_WINDOW_DAYS = 0
+
+# **THE DEPOSIT WINDOW FOR EACH KIND THE ARCHIVES DEPOSITORY MAY HOLD, IN
+# DAYS** — library/decisions/0001-what-the-archives-keep-embed-and-move-
+# cold's "The Depository's deposit windows" section (body_sha256
+# 3d1aa433657c603f13f68dc7699a94d10d1c11751ea7195b38c58e795fc40256), copied
+# here rather than re-derived, as `HOT_WINDOW_DAYS` above already is. A cold
+# signal of a kind listed here moves to the Depository once it is older
+# than its window. `tests/test_deposit_windows.py` pins this dict against a
+# copy of the decision's table, tagged with the same hash, so a later
+# revision of the decision shows up as a changed tag to update rather than
+# a silent drift. Nothing reads this dict yet — the mover is a later slice
+# of library/specs/archives-depository.
+#
+# **The five kinds with an unbounded lookback, and `deletion-record`, are
+# deliberately absent.** `ROUTE_LOOKBACK_DAYS` below says where each
+# lookback comes from; those five kinds' routes read a kind's whole
+# history, and the catalogue the Depository moves rows into has no `meta`
+# for them to read once a row moves (the build plan's "What is broken"
+# section), so they stay in cold storage with no window.
+# `deletion-record`'s own hot window is `None` (never cold), so it is never
+# a cold-tier candidate in the first place and has no window either.
+DEPOSIT_WINDOW_DAYS: dict[str, int] = {
+    "changelog": 180,
+    "model_resolution": 180,
+    "alert": 180,
+    "ops-alert": 180,
+    "deploy_failure": 180,
+    "capability-restored": 180,
+    "session-follow-leak-recovered": 180,
+    "review_verdict": 270,
+    "review_comment": 270,
+    "review-completed": 270,
+    "notification": 180,
+    "cost-report": 180,
+    "security-report": 180,
+    "warrant-report": 180,
+    "activity-outcomes": 180,
+}
+
+# **THE FURTHEST BACK ANY LIBRARY ROUTE, OR ANY CLIENT WHOSE CODE WAS READ,
+# READS EACH KIND** — the lookback `DEPOSIT_WINDOW_DAYS` above is sized
+# against, library/specs/archives-depository §1's own column, each entry
+# citing the route or client read that sets it. `None` means unbounded:
+# that route reads the kind's whole history (newest per PR, repo or
+# component, or an all-time count), so the kind gets no deposit window at
+# all and stays in cold storage. `deletion-record` has no entry here: no
+# route is cited for it, and it never leaves hot storage regardless.
+ROUTE_LOOKBACK_DAYS: dict[str, int | None] = {
+    # Unbounded: `pr_state_latest` ranks every row per PR (app.py:12771);
+    # `_pr_ci_for_page`'s first-seen check takes the MIN over every row
+    # (app.py:12564); `pr_merged_counts` ranks every row (app.py:13105).
+    "pr_state": None,
+    # Unbounded: the CI join by commit and the per-repo latest capture
+    # (app.py:12511, 12542); `_ci_capture_stats` counts every row
+    # (app.py:13162).
+    "test-result": None,
+    # Unbounded: newest N per repo (app.py:12981).
+    "ci_workflow_run": None,
+    # Unbounded: latest per repo (app.py:13799).
+    "code_coverage": None,
+    # Unbounded: Orient reads the newest per component through `GET
+    # /signals` (decision 0001's text; Orient's code was not read for this
+    # kind).
+    "deploy_success": None,
+    # 7 days at most: `github-activity-capture`'s audit window
+    # (`_AUDIT_WINDOW_MAX`, agent-platform `bin/github-activity-capture:319`).
+    # `changelog-drain`'s own default is 6 hours (`bin/changelog-drain:86,
+    # 198`), shorter than this.
+    "changelog": 7,
+    # 90 days: no Library route reads it by kind; Orient's
+    # `library_client.list_finished_runs` lists it through `GET /signals`
+    # over a window, at most 90 days in `model_comparison_build.
+    # MAX_WINDOW_DAYS` (convivy-orient main, 2026-11-15) — the longest of
+    # the three Orient windows found (`chart_house_build.WINDOW_DAYS` and
+    # `crews_build.RUNS_MAX_WINDOW_DAYS` are both 30).
+    "model_resolution": 90,
+    # No Library route reads these by kind, and Orient's `/engineering/
+    # alerts` read was not checked; treated as 0 since no lookback was
+    # found.
+    "alert": 0,
+    "ops-alert": 0,
+    "deploy_failure": 0,
+    "capability-restored": 0,
+    "session-follow-leak-recovered": 0,
+    # 7 days at most: `github-activity-capture`'s audit window, as
+    # `changelog`'s above.
+    "review_verdict": 7,
+    "review_comment": 7,
+    "review-completed": 7,
+    # Nothing reads it.
+    "notification": 0,
+    # Newest only.
+    "cost-report": 0,
+    "security-report": 0,
+    "warrant-report": 0,
+    # Newest only, but the discard sweep's thinning rule needs a full ISO
+    # week plus the 48-hour grace period (`THINNED_KINDS` above, and
+    # `discard_sweep._week_bucket`) to tell a week's first report from the
+    # rest: 7 days + 2 days.
+    "activity-outcomes": 9,
+}
 
 
 def _archives_signal_embeddable(row) -> bool:

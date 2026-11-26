@@ -8,11 +8,11 @@ named gap rather than an oversight.** ADR-0066 requires the enrolling
 machine's key be generated in its own Secure Enclave, non-exportable
 (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`). Creating a Secure Enclave
 key is a Security.framework call (`SecKeyCreateRandomKey` with
-`kSecAttrTokenIDSecureEnclave`) with no Python binding in this repo's
-dependency set: `cryptography` is not a dependency here (see `tests/
-tls_ca.py`'s own docstring), adding one for this alone would be a dependency
-change out of scope for this PR, and CPython's `ssl`/`hashlib` modules do
-not expose Security.framework at all. `platform/decisions/0065` names the
+`kSecAttrTokenIDSecureEnclave`) with no Python binding at all —
+`cryptography` (a dependency since `person_save.py`'s signing-certificate
+verification, platform/contracts/library-protocol §2.2) does not reach the
+Enclave either, and CPython's `ssl`/`hashlib` modules do not expose
+Security.framework at all. `platform/decisions/0065` names the
 Individuator, written in Swift, as the client that reaches the enclave
 directly — it does not exist yet. This tool is what makes the CSR step of
 the issuance path runnable in the meantime.

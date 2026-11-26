@@ -298,6 +298,33 @@ def test_library_install_deploys_correctly_when_invoked_through_a_symlink(seed_r
 # --- pure functions, via the sourcing driver --------------------------------
 
 
+@pytest.mark.parametrize("url", [
+    "https://github.com/convivy/library.git",
+    "https://github.com/convivy/library",
+    "https://github.com/convivy/library/",
+    "https://github.com/convivy/library.git/",
+    "git@github.com:convivy/library.git",
+])
+def test_github_owner_repo_reads_a_github_origin(seed_repo, home, url):
+    result = run_sourced(seed_repo, home, "_github_owner_repo", url)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "convivy/library"
+
+
+@pytest.mark.parametrize("url", [
+    "https://github.com/convivy/library/extra",
+    "https://github.com/convivy",
+    "https://gitlab.com/convivy/library.git",
+    "/srv/convivy/origin.git",
+    "file:///srv/convivy/origin.git",
+    "",
+])
+def test_github_owner_repo_refuses_anything_else(seed_repo, home, url):
+    result = run_sourced(seed_repo, home, "_github_owner_repo", url)
+    assert result.returncode == 1
+    assert result.stdout == ""
+
+
 def test_plist_env_value_reads_a_set_key(seed_repo, home, tmp_path):
     plist = tmp_path / "with-port.plist"
     plist.write_text(_plist_text({"LIBRARY_PORT": "9100", "LIBRARY_DB": "/x"}))
@@ -525,6 +552,88 @@ def test_a_fetch_failure_names_refs_stash_when_present(seed_repo, home):
     assert not log.exists()
     assert _git(seed_repo, "show-ref", "--verify", "--quiet", "refs/stash", check=False).returncode == 0, (
         "this must never remove refs/stash itself")
+
+
+# --- step (a)'s fetch routes through agentctl for a github.com origin
+# (Builder's ssh-to-https move, the machine's own GitHub ssh key going away) —
+# never an ambient credential, and never a fallback on a failed mint. A
+# local origin (every other case in this file) keeps fetching through
+# plain git. ------------------------------------------------------------
+
+
+def test_a_github_origin_routes_the_fetch_through_agentctl(
+        seed_repo, home, tmp_path, health_file):
+    baseline = _git(seed_repo, "rev-parse", "main").stdout.strip()
+    deploy_dir = home / ".local" / "deploy" / "library"
+    deploy_dir.mkdir(parents=True)
+    (deploy_dir / "DEPLOYED_COMMIT").write_text(f"ref: main\ncommit: {baseline}\n")
+    _git(seed_repo, "remote", "set-url", "origin", "https://github.com/acme/library.git")
+
+    log = home.parent / "agentctl-calls.log"
+    stub_agentctl = tmp_path / "stub-agentctl"
+    # Refuses `-C` the way the real `agentctl git` does ("unrecognized
+    # arguments: -C"), and records the directory it ran in, since the
+    # checkout is named by the working directory.
+    stub_agentctl.write_text(
+        "#!/bin/sh\n"
+        "for a in \"$@\"; do [ \"$a\" = -C ] && {{ echo 'agentctl: error: unrecognized arguments: -C' >&2; exit 2; }}; done\n"
+        "printf '%s %s\\n' \"$(pwd -P)\" \"$*\" >> \"{log}\"\nexit 0\n".format(log=log))
+    stub_agentctl.chmod(0o755)
+    install_library_stub = _external_stub(seed_repo, tmp_path / "ext")
+
+    result = run_library_install(
+        seed_repo, home,
+        extra_env={**_confirmed_health_env(health_file, baseline, install_library_stub),
+                   "LIBRARY_INSTALL_TEST_AGENTCTL": str(stub_agentctl)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert log.exists()
+    assert log.read_text().splitlines() == [
+        f"{Path(seed_repo).resolve()} git -R acme/library fetch --quiet origin"]
+
+
+def test_a_failed_agentctl_mint_refuses_the_fetch_without_falling_back(
+        seed_repo, home, tmp_path):
+    _git(seed_repo, "remote", "set-url", "origin", "https://github.com/acme/library.git")
+    stub_agentctl = tmp_path / "stub-agentctl-fails"
+    stub_agentctl.write_text(
+        "#!/bin/sh\n"
+        "echo 'agentctl: cannot mint a read-only GitHub token for acme/library.' >&2\n"
+        "exit 2\n")
+    stub_agentctl.chmod(0o755)
+
+    log = home.parent / "calls.log"
+    result = run_library_install(
+        seed_repo, home, call_log=log,
+        extra_env={"LIBRARY_INSTALL_TEST_AGENTCTL": str(stub_agentctl)})
+    assert result.returncode == 1
+    combined = result.stdout + result.stderr
+    assert "could not fetch origin" in combined
+    assert "cannot mint a read-only GitHub token" in combined
+    assert not log.exists()
+
+
+def test_a_local_origin_fetches_without_agentctl(seed_repo, home, health_file, tmp_path):
+    """Every other case in this file already proves this (none of them sets
+    LIBRARY_INSTALL_TEST_AGENTCTL), but this makes the contract explicit: a
+    local "origin" (the only kind seed_repo ever has) must never reach for
+    agentctl, even when it would otherwise be available — pointed here at
+    a stub that fails loudly if it is ever invoked."""
+    baseline = _git(seed_repo, "rev-parse", "main").stdout.strip()
+    deploy_dir = home / ".local" / "deploy" / "library"
+    deploy_dir.mkdir(parents=True)
+    (deploy_dir / "DEPLOYED_COMMIT").write_text(f"ref: main\ncommit: {baseline}\n")
+    stub_agentctl = tmp_path / "stub-agentctl-must-not-run"
+    stub_agentctl.write_text(
+        "#!/bin/sh\necho 'agentctl must not run for a local origin' >&2\nexit 1\n")
+    stub_agentctl.chmod(0o755)
+    install_library_stub = _external_stub(seed_repo, tmp_path / "ext")
+
+    result = run_library_install(
+        seed_repo, home,
+        extra_env={**_confirmed_health_env(health_file, baseline, install_library_stub),
+                   "LIBRARY_INSTALL_TEST_AGENTCTL": str(stub_agentctl)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "agentctl must not run" not in (result.stdout + result.stderr)
 
 
 def test_a_non_main_branch_is_refused_and_never_checked_out_for_the_operator(seed_repo, home):

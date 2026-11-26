@@ -1889,6 +1889,114 @@ def test_library_db_sidecar_files_skipped_when_absent(tree):
     assert result.returncode == 0, result.stderr
 
 
+def _stat_vanish_shim(tmp_path, target):
+    """A `stat` stub that deletes `target` the instant anything stats it.
+
+    Models the sqlite race directly rather than timing it: `check_sidecar_path`
+    runs `[ -e ]` first and only then walks the path, and on the deployment
+    machine sqlite closed the last connection and removed the `-shm` file
+    somewhere in that gap (2026-11-07, library PR 354's deploy). Here the gap
+    is the first `stat` call the walk makes on `target` — this stub deletes it
+    right there, so every run hits the race the same way.
+
+    Prepended ahead of the rest of PATH, same shape as the `getfacl` stubs
+    above; refuse_component's other `stat` calls, on every ancestor
+    component that is not `target`, pass straight through to the real `stat`.
+    """
+    real_stat = shutil.which("stat")
+    assert real_stat is not None, "no real `stat` on PATH to wrap"
+    stub_dir = tmp_path / "stat_vanish_shim"
+    stub_dir.mkdir()
+    stub = stub_dir / "stat"
+    stub.write_text(
+        "#!/bin/sh\n"
+        f'real="{real_stat}"\n'
+        f'target="{target}"\n'
+        'last=""\n'
+        'for a in "$@"; do last="$a"; done\n'
+        'if [ "$last" = "$target" ]; then rm -f "$target"; fi\n'
+        'exec "$real" "$@"\n'
+    )
+    stub.chmod(0o755)
+    return stub_dir
+
+
+def _run_guard_with_stat_shim(stub_dir, extra_env):
+    env = dict(extra_env, PATH=f"{stub_dir}{os.pathsep}{BASE_ENV.get('PATH', '')}")
+    return run_guard(HARMLESS, extra_env=env)
+
+
+def test_library_db_wal_vanishing_before_the_walk_is_allowed(tree):
+    """The race itself: `-wal` is there for `[ -e ]` and gone by the time the
+    walk stats it, and that must be accepted, not refused.
+    """
+    store = tree / "store"
+    store.mkdir()
+    store.chmod(0o700)
+    db = store / "library.db"
+    db.write_text("x")
+    db.chmod(0o600)
+    wal = store / "library.db-wal"
+    wal.write_text("x")
+    wal.chmod(0o600)
+
+    stub_dir = _stat_vanish_shim(tree, wal)
+    result = _run_guard_with_stat_shim(stub_dir, {"LIBRARY_DB": str(db)})
+
+    assert result.returncode == 0, result.stderr
+    assert_allowed(result)
+    assert not wal.exists(), "the shim should have removed it"
+    assert "disappeared during the check" in result.stderr, result.stderr
+
+
+def test_library_db_shm_vanishing_before_the_walk_is_allowed(tree):
+    """The `-shm` sibling, raced the same way as `-wal` above."""
+    store = tree / "store"
+    store.mkdir()
+    store.chmod(0o700)
+    db = store / "library.db"
+    db.write_text("x")
+    db.chmod(0o600)
+    shm = store / "library.db-shm"
+    shm.write_text("x")
+    shm.chmod(0o600)
+
+    stub_dir = _stat_vanish_shim(tree, shm)
+    result = _run_guard_with_stat_shim(stub_dir, {"LIBRARY_DB": str(db)})
+
+    assert result.returncode == 0, result.stderr
+    assert_allowed(result)
+    assert not shm.exists(), "the shim should have removed it"
+    assert "disappeared during the check" in result.stderr, result.stderr
+
+
+def test_library_db_wal_failing_the_walk_while_present_is_still_refused(tree):
+    """The other half of the fix: a `-wal` the shim does NOT touch still
+    fails the walk for cause (group-readable) and is still refused with
+    today's exit status, 78 — accepting a vanished sidecar must not also
+    swallow a real one."""
+    store = tree / "store"
+    store.mkdir()
+    store.chmod(0o700)
+    db = store / "library.db"
+    db.write_text("x")
+    db.chmod(0o600)
+    wal = store / "library.db-wal"
+    wal.write_text("x")
+    wal.chmod(0o640)
+
+    # The shim targets a path nothing here ever stats, so it is active (PATH
+    # carries it ahead of the real `stat`) but never fires — the walk's own
+    # `stat` calls all fall through to the real tool unmodified.
+    stub_dir = _stat_vanish_shim(tree, tree / "never-stat-this")
+    result = _run_guard_with_stat_shim(stub_dir, {"LIBRARY_DB": str(db)})
+
+    assert result.returncode == REFUSED, result.stderr
+    assert_refused(result, wal)
+    assert "accessible by its group" in result.stderr, result.stderr
+    assert wal.exists()
+
+
 def test_unset_library_db_skips_the_whole_check():
     """LIBRARY_DB has no default (store.resolve_db's own docstring), so a
     process this guard runs against that never names one has nothing here

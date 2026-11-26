@@ -86,6 +86,25 @@ def _insert_signal(db_path, sig_id, kind, *, product="fennick", body="body",
     conn.close()
 
 
+def _insert_catalogue_row(db_path, sig_id, kind, *, product="fennick",
+                          body_bytes=0, meta_bytes=0, ingested_at=None,
+                          privacy_class="internal", volume_id="v1"):
+    """A row standing in for one the mover has already sealed into a
+    volume — `test_archived_signal_lists.py`'s own fixture pattern, since
+    this file never runs the mover either."""
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "INSERT INTO depository_catalogue (id, source, kind, actor, "
+        "ingested_by, product, refs, privacy_class, ingested_at, "
+        "volume_id, row_sha256, body_bytes, meta_bytes) VALUES "
+        "(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (sig_id, "test", kind, "someone", "someone", product, "[]",
+         privacy_class, ingested_at or _ts(days=200), volume_id,
+         "deadbeef", body_bytes, meta_bytes))
+    conn.commit()
+    conn.close()
+
+
 def _vec(dominant: int) -> bytes:
     values = [0.0] * vectors.EMBED_DIM
     values[dominant % vectors.EMBED_DIM] = 1.0
@@ -492,8 +511,8 @@ def test_storage_refuses_an_unrecognised_parameter(env):
     assert r.status_code == 400
     assert r.json()["unknown"] == ["kind"]
     assert r.json()["supported"] == sorted(
-        ["threshold_bytes_cold", "threshold_bytes_hot",
-         "threshold_bytes_vectors", "window_days"])
+        ["threshold_bytes_cold", "threshold_bytes_depository",
+         "threshold_bytes_hot", "threshold_bytes_vectors", "window_days"])
 
 
 # --- scoping: a product-scoped caller sees only its own by_kind ----------
@@ -534,6 +553,12 @@ def test_a_scoped_caller_sees_no_platform_wide_tier_size_or_project_count(
     _insert_signal(db, "sig_sc", "note", product="galley",
                    body="y" * 5000, embedded_at=_ts(days=1))
     _insert_vector_row(vectors.VEC_TABLE, "sig_sc")
+    # So the depository tier's own `size_bytes` is nonzero too, below —
+    # it is a sum over `depository_catalogue`, not a `dbstat` walk, so it
+    # starts at 0 rather than the "schema always occupies a page" floor
+    # the other three tiers get for free.
+    _insert_catalogue_row(db, "sig_arch", "note", product="galley",
+                          body_bytes=100, meta_bytes=10)
 
     client = TestClient(libapp.app)
     r = client.get("/signals/storage", headers=_h(AGENT))  # scoped to fennick

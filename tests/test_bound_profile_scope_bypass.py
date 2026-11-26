@@ -30,6 +30,7 @@ import app as libapp
 import crew_registry
 import identity
 import lease
+import project_registry
 import protocol
 import reference
 import black_box_tables
@@ -38,6 +39,7 @@ import store
 AGENT_UNBOUND = "agent-token-unbound"
 AGENT_BOUND_FENNICK = "agent-token-bound-fennick"
 AGENT_BOUND_COMPANY = "agent-token-bound-company"
+AGENT_CREW_SCOPED = "agent-token-crew-scoped"
 
 ORCHESTRATOR = identity.Identity(actor="co-library-test", kind="orchestrator")
 
@@ -96,7 +98,8 @@ def client(tmp_path, monkeypatch, vector_index, ledger_tables):
             blocking_root_id TEXT, blocking_holder TEXT, blocks_by TEXT, blocking_taken_for TEXT);
         CREATE TABLE call_slips (
             id TEXT PRIMARY KEY, item_id TEXT, product TEXT, claim_owner_label TEXT,
-            issued_at TEXT, expires_at TEXT, grant_json TEXT, crew TEXT);
+            issued_at TEXT, expires_at TEXT, grant_json TEXT, crew TEXT,
+            entity TEXT);
         CREATE TABLE roster_agents (
             id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
             source_doc TEXT,
@@ -114,6 +117,34 @@ def client(tmp_path, monkeypatch, vector_index, ledger_tables):
             repo TEXT, product TEXT, documents TEXT NOT NULL,
             issued_by TEXT NOT NULL, issued_at TEXT NOT NULL,
             expires_at TEXT NOT NULL, redeemed_at TEXT, redeemed_by TEXT);
+        CREATE TABLE crew_reference_scopes (
+            slug TEXT PRIMARY KEY,
+            scope TEXT NOT NULL,
+            set_by TEXT NOT NULL,
+            set_at TEXT NOT NULL
+        );
+        CREATE TABLE crew_reference_scope_history (
+            id INTEGER PRIMARY KEY,
+            slug TEXT NOT NULL,
+            before TEXT,
+            after TEXT,
+            actor TEXT NOT NULL,
+            at TEXT NOT NULL
+        );
+        CREATE TABLE project_registry (
+            id INTEGER PRIMARY KEY,
+            slug TEXT NOT NULL UNIQUE,
+            entry TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            updated_by TEXT NOT NULL
+        );
+        CREATE TABLE project_registry_edits (
+            id INTEGER PRIMARY KEY,
+            slug TEXT NOT NULL,
+            actor TEXT NOT NULL,
+            at TEXT NOT NULL,
+            changes TEXT NOT NULL
+        );
     """ + black_box_tables.DDL)
     for item_id, product in ((ITEM_FENNICK, "fennick"), (ITEM_COMPANY, "company"),
                              (ITEM_FENNICK_B, "fennick"), (ITEM_FENNICK_C, "fennick"),
@@ -157,10 +188,14 @@ def client(tmp_path, monkeypatch, vector_index, ledger_tables):
                           "profile": "fennick/daytime"},
         AGENT_BOUND_COMPANY: {"name": "company-crew", "products": ["*"],
                              "profile": "company/daytime"},
+        AGENT_CREW_SCOPED: {"name": "scoped-crew-agent", "products": ["*"],
+                           "crew": "narrow-crew"},
     }))
     vector_index(db)
     ledger_tables(db)
     monkeypatch.setattr(store, "DB_PATH", db)
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD",
+                        tmp_path / "no-install-record.json")
     black_box_tables.use_registry(tmp_path, monkeypatch, entries={
         "_meta": {}, "fennick": {"repos": []}, "company": {"repos": []}})
     monkeypatch.setattr(reference, "INDEX_DB", index)
@@ -174,6 +209,11 @@ def client(tmp_path, monkeypatch, vector_index, ledger_tables):
     crew_registry.profile_put(
         ORCHESTRATOR, "company", "daytime",
         [{"kind": "agent", "project": ["company"]}], [])
+    project_registry.replace({"narrow-crew": {"repos": []}},
+                             actor="test, bound-profile-scope-bypass")
+    store.set_crew_reference_scope(
+        actor="test, bound-profile-scope-bypass", slug="narrow-crew",
+        scope={"projects": ["company"]})
     return TestClient(libapp.app)
 
 
@@ -470,3 +510,59 @@ def test_bound_identity_naming_a_persona_inside_its_profile_gets_its_definition(
     assert r.status_code == 200, r.text
     assert r.json()["persona_resolved"] is True
     assert r.json()["persona_md"] != libapp._persona_md("inside-fennick")
+
+
+# --- CQ·283: the persona lookup applies the presenting crew's
+# `reference_scope` (platform/decisions/0107), because `persona_md` carries
+# the matched document's body, except to the shared roster's definitions in
+# `ROSTER_AGENT_PROJECTS`, which every crew's runs are dispatched as.
+# `narrow-crew`'s scope is `{"projects": ["company"]}` and it carries no
+# dispatch profile.
+
+
+def test_crew_scoped_identity_naming_a_persona_outside_its_crew_scope_gets_no_definition(
+        client):
+    """`inside-fennick` resolves to `fennick/agents/inside-fennick`, a real,
+    model-pinning document outside `narrow-crew`'s scope and outside the
+    roster's projects. The crew-scoped identity learns nothing from it: the
+    same answer a persona that resolves to nothing at all gets
+    (security-reviewer, library#390 round 1)."""
+    outside = _checkout_persona(client, AGENT_CREW_SCOPED, ITEM_COMPANY,
+                                "inside-fennick")
+    assert outside.status_code == 200, outside.text
+    nonexistent = _checkout_persona(client, AGENT_CREW_SCOPED, ITEM_FENNICK_B,
+                                    "no-such-persona-at-all", owner="s2")
+    assert nonexistent.status_code == 200, nonexistent.text
+    o, n = outside.json(), nonexistent.json()
+    assert o["model"] == n["model"] == libapp._MODEL_NOT_RESOLVED
+    assert o["persona_md"] == libapp._persona_md("inside-fennick")
+    assert n["persona_md"] == libapp._persona_md("no-such-persona-at-all")
+    assert (o["persona_resolved"], o["persona_unresolved_reason"]) == (
+        n["persona_resolved"], n["persona_unresolved_reason"]) == (
+        False, "unresolved")
+
+
+def test_crew_scoped_identity_naming_a_roster_persona_gets_its_definition(
+        client, monkeypatch):
+    """A roster definition resolves whatever the crew's scope: `narrow-crew`
+    reads only `company`, and `inside-fennick` lives in `fennick`, so the
+    roster's projects are set to `fennick` for this test. The run gets the
+    definition and its model pin."""
+    monkeypatch.setattr(libapp, "ROSTER_AGENT_PROJECTS", ("fennick",))
+    r = _checkout_persona(client, AGENT_CREW_SCOPED, ITEM_COMPANY, "inside-fennick")
+    assert r.status_code == 200, r.text
+    assert r.json()["persona_resolved"] is True
+    assert r.json()["model"] != libapp._MODEL_NOT_RESOLVED
+    assert r.json()["persona_md"] != libapp._persona_md("inside-fennick")
+
+
+def test_crew_scoped_identity_naming_a_persona_inside_its_crew_scope_gets_its_definition(
+        client):
+    """`outside-fennick` resolves to `company/agents/outside-fennick`, inside
+    `narrow-crew`'s scope (`project: [company]`) — served exactly as a
+    persona lookup always has been for a document in scope."""
+    r = _checkout_persona(client, AGENT_CREW_SCOPED, ITEM_COMPANY, "outside-fennick")
+    assert r.status_code == 200, r.text
+    assert r.json()["persona_resolved"] is True
+    assert r.json()["model"] == "opus"
+    assert r.json()["persona_md"] != libapp._persona_md("outside-fennick")

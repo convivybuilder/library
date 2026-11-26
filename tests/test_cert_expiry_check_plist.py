@@ -31,10 +31,19 @@ FIXED_HOME = "/srv/fixture-home"
 
 
 def _rendered(path: Path) -> dict:
+    # This call itself is microseconds of real work (an awk substitution),
+    # but CI's always-run batch (tests/subprocess_untraced.txt) puts every
+    # subprocess-spawning file in this suite into the same -n 4 run on a
+    # 4-vCPU box with no spare core — so a fork/exec here can queue behind
+    # another worker's much heavier one (a venv build, a pip install, a real
+    # `alembic upgrade head`). Confirmed: this exact call timed out at 10s in
+    # CI run 42414818914 with nothing else wrong. 60s is generous against
+    # that queuing without masking an actual hang in install-library, which
+    # would take far longer than any plausible queue.
     result = subprocess.run(
         [str(INSTALLER), "--internal-render-plist", str(path)],
         env={**os.environ, "HOME": FIXED_HOME},
-        capture_output=True, timeout=10, check=True)
+        capture_output=True, timeout=60, check=True)
     return plistlib.loads(result.stdout)
 
 

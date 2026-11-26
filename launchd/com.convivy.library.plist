@@ -77,6 +77,28 @@
        adopter's own project. Unset or unreadable admits the baseline only —
        today's behaviour — so this variable was safe to add ahead of being set.
 
+       THE DEPLOYED VALUE OF LIBRARY_DEPOSITORY_DIR_FILE IS "@@LIBRARY_HOME@@/.library/depository-dir"
+       (archives-depository.md slice 0). The Depository device's mount path
+       belongs to one machine, so this template never names it: the
+       operator writes it, one line, to that file once the device is
+       mounted, and `depository.device_dir_setting` reads it. LIBRARY_DEPOSITORY_DIR
+       itself stays unset here; set directly, it wins over the file. A
+       missing, unreadable or blank file reads as "unconfigured", which
+       /health reports, and never refuses to start, so the deploy watcher
+       can install this commit on a machine with no device. The key and
+       cache paths below are local, so they are set outright.
+
+       THE DEPLOYED VALUE OF LIBRARY_DEPOSITORY_KEY_FILE IS "@@LIBRARY_HOME@@/.library/depository.key"
+       (archives-depository.md §2's own proposed path). `init_depository.py`
+       alone creates this file; nothing else ever writes it, and this process
+       only reads it once a device is configured and reachable.
+
+       THE DEPLOYED VALUE OF LIBRARY_DEPOSITORY_CACHE_DIR IS "@@LIBRARY_HOME@@/.library/depository-cache"
+       (archives-depository.md §2's own proposed path). `depository.VolumeCache`
+       holds decrypted volumes here, bounded by LIBRARY_DEPOSITORY_CACHE_BYTES
+       (default 1 GiB, archives-depository.md §2) — a variable this file does
+       not set, since the code default already matches the plan's own figure.
+
        THE CHECK THAT DISTINGUISHES THIS FILE FROM THE RUNNING JOB, which reading
        either one alone cannot:
 
@@ -110,6 +132,12 @@
     <string>@@LIBRARY_HOME@@/Convivy/convivy-orient/api-tokens.json</string>
     <key>LIBRARY_KNOWLEDGE_ROOT</key>
     <string>@@LIBRARY_HOME@@/Convivy/knowledge</string>
+    <key>LIBRARY_DEPOSITORY_DIR_FILE</key>
+    <string>@@LIBRARY_HOME@@/.library/depository-dir</string>
+    <key>LIBRARY_DEPOSITORY_KEY_FILE</key>
+    <string>@@LIBRARY_HOME@@/.library/depository.key</string>
+    <key>LIBRARY_DEPOSITORY_CACHE_DIR</key>
+    <string>@@LIBRARY_HOME@@/.library/depository-cache</string>
   </dict>
   <key>WorkingDirectory</key>
   <string>@@LIBRARY_HOME@@/.local/deploy/library</string>

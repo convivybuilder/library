@@ -38,13 +38,21 @@ written, on every mint and every `--revoke`.
 
 `--file agents` resolves as `agent` unless `--kind system` is given —
 `approved_client` is never nameable there (`identity.NAMEABLE_KINDS`) — and
-there alone `--crew` names which crew took the credential (CQ·10). `--file
-clients`'s every entry resolves as `approved_client` regardless of what it
-says, and there alone `--holds-reserved` and `--withholds` narrow the
-human-reserved capabilities a client credential carries. `--grants` adds
-capabilities beyond the role's own in either file — all of these validated with `identity`'s own
-load-time validators, so this command cannot write an entry `identity` would
-then refuse to serve.
+there alone `--crew` names which crew took the credential (CQ·10), and
+`--all-entities`, given only with `--crew`, marks that crew's credential as
+acting across every entity rather than being narrowed to one
+(library-protocol §2.7). `--file clients`'s every entry resolves as
+`approved_client` regardless of what it says, and there alone
+`--holds-reserved` narrows the human-reserved
+capabilities a client credential carries. `--withholds` narrows either
+file's role capabilities; on `--file agents`, a name no role defines or a
+human-reserved one is refused at mint time, the same refusal `identity`
+raises reading the file back, while on `--file clients` an unknown name is
+written as a no-op (`identity` tolerates it there, since nothing can hold a
+capability no role defines). `--grants` adds capabilities beyond the role's
+own in either file — all of these validated with `identity`'s own load-time
+validators, so this command cannot write an entry `identity` would then
+refuse to serve.
 
 **The token is generated here with `secrets.token_urlsafe(32)`, printed on
 stdout, and nothing else is.** Status goes to stderr, so
@@ -103,6 +111,7 @@ from pathlib import Path
 
 os.environ.setdefault("LIBRARY_DB", "/nonexistent/mint-credential-placeholder.db")
 
+import credential_binding  # noqa: E402  (see the module docstring's note above)
 import identity  # noqa: E402  (see the module docstring's note above)
 
 FILES = {"agents": lambda: identity.TOKENS, "clients": lambda: identity.CLIENT_TOKENS}
@@ -190,15 +199,35 @@ def _tokens_named(entries: dict, name: str) -> list[str]:
             if isinstance(meta, dict) and meta.get("name") == name]
 
 
-def _atomic_write(path: Path, data: bytes) -> None:
+def _atomic_write(path: Path, data: bytes, *, keep_owner: bool = False) -> None:
     """Replace `path` with `data`, mode 0600, never leaving a half-written
     file where `identity._tokens()`/`identity._client_tokens()` would read
     it. `mkstemp` creates its file 0600, and the rename is atomic within the
     directory — the same shape `bootstrap_library.py`'s own `_atomic_write`
     uses. `os.replace` never follows a symlink at `path`: rename(2) replaces
-    the directory entry itself, not whatever it points to."""
+    the directory entry itself, not whatever it points to.
+
+    **`keep_owner` makes the new file keep the replaced file's owner and
+    group**, set on the temporary file before the rename, so the store is
+    never owned by anyone else for an instant. The token stores pass it,
+    because a scope_operator credential is minted as root
+    (platform/specs/e20-kb-through-the-library-plan), and the running
+    Library re-reads its store on every request as the account that owns
+    it: a root-owned store fails closed, and every credential then answers
+    401. A caller that cannot set that owner gets `PermissionError`, and
+    nothing is written. `--out` does not pass it, because the plaintext file
+    must belong to whoever wrote it, never to a pre-existing file's owner."""
+    owner = None
+    if keep_owner:
+        try:
+            st = os.lstat(path)
+            owner = (st.st_uid, st.st_gid)
+        except FileNotFoundError:
+            owner = None
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
+        if owner is not None and owner != (os.geteuid(), os.getegid()):
+            os.fchown(fd, *owner)
         with os.fdopen(fd, "wb") as f:
             f.write(data)
             f.flush()
@@ -427,21 +456,29 @@ def _client_fields(withholds: list[str], holds_reserved: list[str] | None,
     return fields
 
 
-def _agent_fields(grants: list[str], kind: str, label: str) -> dict:
-    """`{"grants": [...]}`, or `{}` when `grants` is empty — validated with
-    `identity`'s own load-time validator so this command cannot write an
-    entry `identity.resolve` would then refuse to serve.
-    `_entry_capabilities` is the exact function `identity.resolve()` calls
-    over every agents-file entry at read time; it refuses an unknown
-    capability, a human-reserved one, and `roster.write` on any kind but
-    `orchestrator`, so none of those rules are repeated here."""
-    if not grants:
+def _agent_fields(grants: list[str], withholds: list[str], kind: str,
+                  label: str) -> dict:
+    """`{"grants": [...]}` and/or `{"withholds": [...]}`, each present only
+    when non-empty — validated with `identity`'s own load-time validator so
+    this command cannot write an entry `identity.resolve` would then refuse
+    to serve. `_entry_capabilities` is the exact function `identity.resolve()`
+    calls over every agents-file entry at read time; it refuses an unknown
+    capability (in either list), a human-reserved one, and `roster.write` or
+    `registry.write` in `grants` on any kind but `orchestrator`, so none of
+    those rules are repeated here."""
+    if not grants and not withholds:
         return {}
     try:
-        grants_fs, _ = identity._entry_capabilities({"grants": grants}, kind, label)
+        grants_fs, withholds_fs = identity._entry_capabilities(
+            {"grants": grants, "withholds": withholds}, kind, label)
     except identity._BadEntry as exc:
         raise Refused(str(exc)) from None
-    return {"grants": sorted(grants_fs)} if grants_fs else {}
+    fields: dict = {}
+    if grants_fs:
+        fields["grants"] = sorted(grants_fs)
+    if withholds_fs:
+        fields["withholds"] = sorted(withholds_fs)
+    return fields
 
 
 def _profile_field(profile: str | None, kind: str, label: str) -> dict:
@@ -479,11 +516,51 @@ def _crew_field(crew: str | None, kind: str, label: str) -> dict:
     return {"crew": validated}
 
 
+def _entity_field(entity: str | None, label: str) -> dict:
+    """`{"entity": "<slug>"}`, or `{}` when `--entity` was not given —
+    validated with `identity._entry_entity`, the exact function
+    `identity.resolve()` calls over every entry at read time, so this
+    command cannot write a value that function would then refuse to serve
+    (§2.7). Available on either `--file`, unlike `--profile`/`--crew`;
+    `main()` and `_build_entry` both refuse `--entity` together with
+    `--crew` before this is ever called, since a crew credential's entity
+    comes from its crew, read from the registry, never from its own entry."""
+    if entity is None:
+        return {}
+    try:
+        validated = identity._entry_entity({"entity": entity}, label)
+    except identity._BadEntry as exc:
+        raise Refused(str(exc)) from None
+    return {"entity": validated}
+
+
+def _all_entities_field(all_entities: bool, crew: str | None,
+                         label: str) -> dict:
+    """`{"all_entities": True}`, or `{}` when `--all-entities` was not
+    given — validated with `identity._entry_all_entities`, the exact
+    function `identity.resolve()` calls over every agents-file entry at
+    read time, so this command cannot write a value that function would
+    then refuse to serve (§2.7). `--file agents` only, and only with
+    `--crew`; `main()` and `_build_entry` both refuse `--all-entities`
+    without `--crew`, and together with `--entity`, before this is ever
+    called."""
+    if not all_entities:
+        return {}
+    try:
+        validated = identity._entry_all_entities(
+            {"all_entities": True, "crew": crew}, label)
+    except identity._BadEntry as exc:
+        raise Refused(str(exc)) from None
+    return {"all_entities": validated}
+
+
 def _build_entry(*, file: str, path: Path, name: str, products: list[str],
                   kind: str, holds_reserved: list[str] | None,
                   withholds: list[str], grants: list[str],
                   profile: str | None, crew: str | None,
-                  replace: bool) -> tuple[dict, str]:
+                  entity: str | None = None,
+                  all_entities: bool = False,
+                  replace: bool, hashed: bool = False) -> tuple[dict, str]:
     """Validate everything `mint()` would write and generate the token, but
     write nothing: returns `(entries, token)`, where `entries` is the exact
     dict `path` should end up holding. Splitting build from commit lets the
@@ -491,7 +568,31 @@ def _build_entry(*, file: str, path: Path, name: str, products: list[str],
 
     `path` is the caller's job to resolve, through `_resolve_target` —
     refusing a call that names no tokens file happens there, before this
-    function ever runs."""
+    function ever runs.
+
+    **`hashed` picks the key `entries` stores the new entry under, never the
+    value `mint()`/`main()` return.** `False` (the default, every caller
+    before this flag existed): the raw token itself, as always.  `True`: its
+    `sha256:<hex>` digest (`identity.HASHED_KEY_RE`'s shape), so the returned
+    token — which `main()` then refuses to let reach anywhere but `--out` —
+    is the only place the plaintext exists once this returns."""
+    if entity is not None and crew is not None:
+        # The same refusal `main()` gives before argument parsing is done;
+        # repeated here for a caller of `mint()`/`_build_entry` directly,
+        # since the alternative is writing an entry `identity._entry_entity`
+        # would then refuse to serve (§2.7 rule 1).
+        raise Refused(
+            "--entity and --crew are mutually exclusive; a crew credential's "
+            "entity comes from its crew, read from the registry, never from "
+            "--entity")
+    if all_entities and entity is not None:
+        raise Refused(
+            "--all-entities and --entity are mutually exclusive; an "
+            "--all-entities credential has no single entity to narrow to")
+    if all_entities and crew is None:
+        raise Refused(
+            "--all-entities requires --crew; it is the crew's credential "
+            "that acts across every entity, not an entity-less credential")
     _check_mode(path)
     entries = _load_entries(path)
 
@@ -507,16 +608,19 @@ def _build_entry(*, file: str, path: Path, name: str, products: list[str],
     if file == "agents":
         if kind != "agent":
             entry["kind"] = kind
-        entry.update(_agent_fields(grants, kind, f"{name!r} (new)"))
+        entry.update(_agent_fields(grants, withholds, kind, f"{name!r} (new)"))
         entry.update(_profile_field(profile, kind, f"{name!r} (new)"))
         entry.update(_crew_field(crew, kind, f"{name!r} (new)"))
+        entry.update(_all_entities_field(all_entities, crew, f"{name!r} (new)"))
     else:
         entry.update(_client_fields(withholds, holds_reserved, grants, f"{name!r} (new)"))
+    entry.update(_entity_field(entity, f"{name!r} (new)"))
 
     token = secrets.token_urlsafe(32)
     for tok in existing:
         del entries[tok]
-    entries[token] = entry
+    key = f"sha256:{credential_binding.sha256_token(token)}" if hashed else token
+    entries[key] = entry
     return entries, token
 
 
@@ -524,7 +628,8 @@ def _commit(path: Path, entries: dict) -> None:
     """Write `entries` to `path` atomically — the store commit, meant to run
     last, after `--out` (if any) has already fully landed."""
     _ensure_private_dir(path.parent)
-    _atomic_write(path, json.dumps(entries, indent=2).encode("utf-8"))
+    _atomic_write(path, json.dumps(entries, indent=2).encode("utf-8"),
+                  keep_owner=True)
 
 
 def _revoke_entry(path: Path, name: str) -> None:
@@ -546,14 +651,16 @@ def _revoke_entry(path: Path, name: str) -> None:
             f"{len(matches)} credentials are named {name!r} in {path}; "
             f"refusing to guess which one to remove. Nothing was written.")
     del entries[matches[0]]
-    _atomic_write(path, json.dumps(entries, indent=2).encode("utf-8"))
+    _atomic_write(path, json.dumps(entries, indent=2).encode("utf-8"),
+                  keep_owner=True)
 
 
 def mint(*, file: str, name: str, products: list[str], kind: str,
          holds_reserved: list[str] | None, withholds: list[str],
          grants: list[str] = (), profile: str | None = None,
-         crew: str | None = None, replace: bool,
-         tokens_file: str | None = None) -> str:
+         crew: str | None = None, entity: str | None = None,
+         all_entities: bool = False, replace: bool,
+         tokens_file: str | None = None, hashed: bool = False) -> str:
     """Add one credential to `identity.TOKENS` or `identity.CLIENT_TOKENS`;
     return the raw token. `main` does not call this directly — it needs the
     build and the commit as separate steps to sequence `--out` between them
@@ -561,12 +668,18 @@ def mint(*, file: str, name: str, products: list[str], kind: str,
     credential with no `--out` to land first. Resolves the target through
     `_resolve_target`, the same gate `main()` applies (CQ·244): refused when
     neither `tokens_file` nor the variable `identity` reads for `file` is
-    set."""
+    set.
+
+    **`hashed=True` stores the entry under its digest, as `main()`'s
+    `--hashed` does** — `main()` additionally refuses that flag without
+    `--out`; this function does not, since its caller already has the
+    returned token in hand rather than reading it off stdout."""
     path = _resolve_target(file, tokens_file)
     entries, token = _build_entry(
         file=file, path=path, name=name, products=products, kind=kind,
         holds_reserved=holds_reserved, withholds=withholds, grants=list(grants),
-        profile=profile, crew=crew, replace=replace)
+        profile=profile, crew=crew, entity=entity, all_entities=all_entities,
+        replace=replace, hashed=hashed)
     _commit(path, entries)
     return token
 
@@ -584,11 +697,11 @@ def main(argv=None) -> int:
                         "entry or more than one entry carries that name. "
                         "Incompatible with --out, --replace, --products, "
                         "--kind, --grants, --profile, --crew, "
-                        "--holds-reserved and --withholds.")
+                        "--holds-reserved, --withholds and --hashed.")
     p.add_argument("--products", default=None,
                    help="comma-separated product scope (default: *, every product)")
     p.add_argument("--kind", choices=("agent", "system", "review_record_writer",
-                                      "registrar"),
+                                      "registrar", "reader", "scope_operator"),
                    default=None,
                    help="--file agents only (default: agent); approved_client "
                         "is never nameable in the agents file. "
@@ -597,13 +710,22 @@ def main(argv=None) -> int:
                         "--products, never '*', and takes no --grants, "
                         "--profile or --crew. registrar holds registry.write "
                         "alone (CQ·246) and takes no --grants, --profile or "
-                        "--crew")
+                        "--crew. reader holds item.read, course.read, "
+                        "signal.read and reference.read alone (library epic "
+                        "E46) and takes no --grants; --profile, --crew and "
+                        "--entity are unaffected and scope it like any other "
+                        "agents-file credential. scope_operator holds "
+                        "registry.scope alone (platform/decisions/0107), "
+                        "takes no --grants, --profile or --crew, and is "
+                        "refused without --hashed")
     p.add_argument("--holds-reserved", default=None,
                    help="--file clients only: comma-separated human-reserved "
                         "capabilities this client holds (default: all of them)")
     p.add_argument("--withholds", default=None,
-                   help="--file clients only: comma-separated capabilities "
-                        "this client's role grants but does not hold")
+                   help="comma-separated capabilities this entry's role "
+                        "grants but does not hold, on either --file; refused "
+                        "if a name is unknown to every role, or is "
+                        "human-reserved and --file is agents")
     p.add_argument("--grants", default=None,
                    help="comma-separated capability "
                         "names to add to the role's capabilities — "
@@ -629,6 +751,31 @@ def main(argv=None) -> int:
                         "claim from a different crew's credential (CQ·10). "
                         "Omit for a credential bound to no crew, which "
                         "keeps today's behaviour.")
+    p.add_argument("--entity", default=None, metavar="SLUG",
+                   help="either --file: which entity this credential "
+                        "belongs to — must be one of the install's entities "
+                        "(project_registry.install_entities()); refused "
+                        "together with --crew, since a crew credential's "
+                        "entity comes from its crew, read from the registry "
+                        "(library-protocol §2.7). Narrows --products to the "
+                        "entity's own names, intersected with whatever "
+                        "--products names. Omit for a credential with no "
+                        "entity, which keeps today's unnarrowed behaviour.")
+    p.add_argument("--all-entities", action="store_true",
+                   help="--file agents only, and only with --crew: this "
+                        "crew credential acts across every entity instead "
+                        "of being narrowed to one (library-protocol §2.7). "
+                        "Refused together with --entity, and refused "
+                        "without --crew.")
+    p.add_argument("--hashed", action="store_true",
+                   help="store this entry under the sha256:<hex> digest of "
+                        "its token rather than the token itself, so the "
+                        "tokens file alone is never a usable credential; "
+                        "identity.py matches a presented token against that "
+                        "digest. Refused without --out — the plaintext must "
+                        "land somewhere, and this flag forbids it from "
+                        "landing in the tokens file. Required for --kind "
+                        "scope_operator.")
     p.add_argument("--out", default=None, metavar="PATH",
                    help="write the token to PATH instead of stdout, atomically, "
                         "at mode 0600 from creation, creating its parent "
@@ -685,6 +832,12 @@ def main(argv=None) -> int:
             conflicts.append("--holds-reserved")
         if args.withholds is not None:
             conflicts.append("--withholds")
+        if args.entity is not None:
+            conflicts.append("--entity")
+        if args.all_entities:
+            conflicts.append("--all-entities")
+        if args.hashed:
+            conflicts.append("--hashed")
         if conflicts:
             print(f"mint_credential: --revoke is incompatible with "
                   f"{', '.join(conflicts)}", file=sys.stderr)
@@ -712,10 +865,9 @@ def main(argv=None) -> int:
               "entry in the approved-client file resolves as approved_client "
               "regardless of what it says", file=sys.stderr)
         return 2
-    if args.file == "agents" and (args.holds_reserved is not None
-                                   or args.withholds is not None):
-        print("mint_credential: --holds-reserved and --withholds apply only "
-              "to --file clients", file=sys.stderr)
+    if args.file == "agents" and args.holds_reserved is not None:
+        print("mint_credential: --holds-reserved applies only to --file "
+              "clients", file=sys.stderr)
         return 2
     if args.file == "clients" and args.profile is not None:
         print("mint_credential: --profile applies only to --file agents; a "
@@ -726,6 +878,31 @@ def main(argv=None) -> int:
         print("mint_credential: --crew applies only to --file agents; every "
               "entry in the approved-client file resolves as "
               "approved_client, not as one crew's", file=sys.stderr)
+        return 2
+    if args.entity is not None and args.crew is not None:
+        print("mint_credential: --entity and --crew are mutually exclusive; "
+              "a crew credential's entity comes from its crew, read from "
+              "the registry, never from --entity", file=sys.stderr)
+        return 2
+    if args.all_entities and args.entity is not None:
+        print("mint_credential: --all-entities and --entity are mutually "
+              "exclusive; an --all-entities credential has no single "
+              "entity to narrow to", file=sys.stderr)
+        return 2
+    if args.all_entities and args.crew is None:
+        print("mint_credential: --all-entities requires --crew; it is the "
+              "crew's credential that acts across every entity, not an "
+              "entity-less credential", file=sys.stderr)
+        return 2
+    if args.hashed and args.out is None:
+        print("mint_credential: --hashed requires --out; the plaintext "
+              "token must land somewhere, and --hashed forbids it from "
+              "landing in the tokens file", file=sys.stderr)
+        return 2
+    if args.kind == "scope_operator" and not args.hashed:
+        print("mint_credential: --kind scope_operator requires --hashed; "
+              "its credential must never sit in the tokens file as "
+              "plaintext", file=sys.stderr)
         return 2
 
     products_raw = args.products if args.products is not None else "*"
@@ -766,6 +943,34 @@ def main(argv=None) -> int:
                   f"alone and takes no {', '.join(widening)}", file=sys.stderr)
             return 2
 
+    # A `scope_operator` credential holds `registry.scope` and nothing else
+    # (platform/decisions/0107); any widening flag would make it more than
+    # that, the same reasoning `registrar` above gives.
+    if args.kind == "scope_operator":
+        widening = [flag for flag, value in (("--grants", args.grants),
+                                             ("--profile", args.profile),
+                                             ("--crew", args.crew))
+                    if value is not None]
+        if widening:
+            print(f"mint_credential: --kind scope_operator holds "
+                  f"registry.scope alone and takes no "
+                  f"{', '.join(widening)}", file=sys.stderr)
+            return 2
+
+    # A `reader`'s capability set is the fixed literal `identity.
+    # ROLE_CAPS["reader"]` (library epic E46); `--grants` would widen it,
+    # which `identity._entry_capabilities` refuses once `_build_entry` below
+    # reaches it. Refused here too, before the token file is even read, for
+    # the same early-and-cheap reason `--kind review_record_writer` and
+    # `--kind registrar` refuse their own widening flags above.
+    # `--profile`, `--crew` and `--entity` are not refused: a reader scopes
+    # like any other agents-file credential.
+    if args.kind == "reader" and args.grants is not None:
+        print("mint_credential: --kind reader holds item.read, course.read, "
+              "signal.read and reference.read alone and takes no --grants",
+              file=sys.stderr)
+        return 2
+
     try:
         path = _resolve_target(args.file, args.tokens_file)
     except Refused as e:
@@ -794,7 +999,9 @@ def main(argv=None) -> int:
             grants=_split_caps(args.grants),
             profile=args.profile,
             crew=args.crew,
-            replace=args.replace)
+            entity=args.entity,
+            all_entities=args.all_entities,
+            replace=args.replace, hashed=args.hashed)
     except Refused as e:
         print(f"mint_credential: {e}", file=sys.stderr)
         return 1

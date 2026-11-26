@@ -292,6 +292,17 @@ def test_ordering_is_newest_first_and_stable_within_a_second(client):
     assert _ids(_refusals(client)) == ["ref_4", "ref_3", "ref_2", "ref_1"]
 
 
+def test_at_is_served_with_an_explicit_utc_offset(client):
+    """CQ·286: the column holds naive UTC text, and the route served it raw, so
+    a client comparing it with an offset-aware datetime raised TypeError. It is
+    served through `store._iso`, the form `GET /leases` serves."""
+    import datetime as dt
+    rows = {x["id"]: x for x in _refusals(client).json()["refusals"]}
+    assert rows["ref_1"]["at"] == "2026-08-20T09:00:00Z"
+    parsed = dt.datetime.fromisoformat(rows["ref_1"]["at"].replace("Z", "+00:00"))
+    assert parsed.utcoffset() == dt.timedelta(0)
+
+
 def test_paging_does_not_repeat_or_skip(client):
     walked, offset = [], 0
     while True:

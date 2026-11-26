@@ -52,7 +52,8 @@ def client(tmp_path, monkeypatch):
             slip_id TEXT UNIQUE, protocol_version INTEGER, state TEXT,
             issued_at TEXT, revoked_at TEXT, secret_sha256 TEXT UNIQUE,
             bound_machine TEXT, crew TEXT, profile TEXT,
-            revoked_cause TEXT, revoked_by TEXT, revocation_detail TEXT)
+            revoked_cause TEXT, revoked_by TEXT, revocation_detail TEXT,
+            entity TEXT)
     """)
     conn.commit()
     conn.close()
@@ -78,7 +79,7 @@ SECRET_HASH_PREFIX = "stored-secret-hash-"
 MACHINE = "bound-machine-name"
 
 
-def _insert_card(db, *, product="fennick"):
+def _insert_card(db, *, product="fennick", entity=None):
     """A fresh active card row, with a unique id/slip_id/hash per call."""
     global _SEQ
     _SEQ += 1
@@ -87,11 +88,11 @@ def _insert_card(db, *, product="fennick"):
     conn.execute(
         "INSERT INTO library_cards (id, actor, product, item_id, slip_id, "
         "protocol_version, state, issued_at, secret_sha256, bound_machine, "
-        "crew) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        "crew, entity) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
         (card_id, "fennick-agent", product, "task_a", f"slip_test{_SEQ}",
          protocol.CURRENT, library_cards.STATE_ACTIVE,
          "2026-11-01 00:00:00", f"{SECRET_HASH_PREFIX}{_SEQ}", MACHINE,
-         "fennick-crew"))
+         "fennick-crew", entity))
     conn.commit()
     conn.close()
     return card_id
@@ -186,6 +187,7 @@ def test_reading_an_active_card_serves_null_revocation_fields(client):
         "state": "active",
         "issued_at": "2026-11-01 00:00:00",
         "crew": "fennick-crew",
+        "entity": None,
         "revoked_at": None,
         "revoked_cause": None,
         "revoked_by": None,

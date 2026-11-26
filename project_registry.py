@@ -341,6 +341,186 @@ LIFECYCLES = ("active", "sunset", "archived")
 MODEL_TIERS = ("opus", "sonnet")
 
 
+# --- the install's entities (CQ·261, §6.8's entity paragraph) --------------
+#
+# The install record person_save.py's own `INSTALL_RECORD` also names, at
+# the same fixed path — not shared, since each reader validates a different
+# key and fails differently: person_save.py answers a bool for one string
+# key, this answers a list for another. Each module keeps its own constant
+# so a test monkeypatches the one it is testing without reaching into the
+# other's.
+
+INSTALL_RECORD = Path("/opt/builder/install.json")
+
+
+class InstallEntitiesUnavailable(Exception):
+    """`install_entities()` could not read the install's entity list:
+    `INSTALL_RECORD` exists but is unreadable, does not parse to a JSON
+    object, or its `entities` key is not a non-empty list of distinct
+    lower-case slugs. Raised only when a write actually needs the list —
+    one naming no `entity` never reads this file."""
+
+
+def install_entities() -> list[str]:
+    """The install's entities: the non-empty list of distinct lower-case
+    slugs `INSTALL_RECORD` names under `entities`, read fresh from that
+    fixed path on every call, with no environment variable or flag naming
+    another — the same single-source-of-truth shape `person_save.
+    library_runs_in_its_own_account` takes for `library_account`.
+
+    **No file, or a file with no `entities` key, is a single-entity
+    install**: returns `["default"]`, the one entity such an install has.
+    **Anything else wrong with the file — unreadable for a reason other
+    than not existing, content that does not parse to a JSON object, or an
+    `entities` value that is not a non-empty list of distinct strings each
+    matching the slug pattern (`_SLUG_OK`) — is a file this function cannot
+    trust to answer either way**, so it raises `InstallEntitiesUnavailable`
+    rather than guess: guessing `["default"]` on a multi-entity install this
+    function cannot actually read would let a crew register into the wrong
+    entity, and guessing an empty or partial list would refuse every
+    registration this install's real entities should accept.
+    """
+    try:
+        raw = INSTALL_RECORD.read_text()
+    except FileNotFoundError:
+        return ["default"]
+    except OSError as exc:
+        raise InstallEntitiesUnavailable(
+            f"{INSTALL_RECORD} is unreadable: {exc}") from None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        raise InstallEntitiesUnavailable(
+            f"{INSTALL_RECORD} does not parse to a JSON object") from None
+    if not isinstance(data, dict):
+        raise InstallEntitiesUnavailable(
+            f"{INSTALL_RECORD} does not parse to a JSON object")
+    if "entities" not in data:
+        return ["default"]
+    entities = data.get("entities")
+    if (not isinstance(entities, list) or not entities
+            or not all(isinstance(e, str) and _SLUG_OK.match(e)
+                       for e in entities)
+            or len(set(entities)) != len(entities)):
+        raise InstallEntitiesUnavailable(
+            f"{INSTALL_RECORD}'s entities is not a non-empty list of "
+            f"distinct lower-case slugs")
+    return list(entities)
+
+
+def entity_errors(document: dict, entities: list[str]) -> list[str]:
+    """Every crew in `document` (a key not starting with `_`) naming an
+    `entity` that `entities` does not list, as one message per crew naming
+    only that crew's slug and value. A crew naming no `entity`, or `None`,
+    is not an error: `load_project_registry.py` loads it unassigned."""
+    errors = []
+    for slug, unit in document.items():
+        if not isinstance(slug, str) or slug.startswith("_"):
+            continue
+        if not isinstance(unit, dict) or "entity" not in unit:
+            continue
+        entity = unit["entity"]
+        if entity is not None and entity not in entities:
+            errors.append(
+                f"{slug!r} names entity {entity!r}, which the install "
+                f"does not list")
+    return errors
+
+
+class AmbiguousCrew(LookupError):
+    """Two registry entries name the same crew (their `crew` fields both
+    equal the slug a credential asked for) — `find_crew_entry` refuses
+    rather than picking one."""
+
+
+def find_crew_entry(document: dict | None, slug: str) -> dict | None:
+    """The one project-registry entry naming crew `slug` — never a
+    `_`-prefixed key, which is registry metadata and not a crew.
+
+    A credential's `crew` names a crew, and the registry records a crew's
+    name in each entry's own `crew` field (`build_crew_row` defaults it to
+    the entry's slug, so the two usually agree; `convivy-deck` is the one
+    live entry where they differ, carrying `crew: "deck"` under slug
+    `convivy-deck`). The entry whose `crew` field equals `slug` is matched
+    first; when none does, the entry whose own slug equals `slug` is used
+    instead, so a credential naming a slug nobody's `crew` field claims
+    still resolves the ordinary way.
+
+    `None` when `document` is empty or absent, or neither match finds an
+    entry. `AmbiguousCrew` when more than one entry's `crew` field names
+    `slug` — picking one would silently resolve to the wrong crew's
+    entity."""
+    if not document:
+        return None
+    by_crew = [k for k, unit in document.items()
+               if isinstance(k, str) and not k.startswith("_")
+               and isinstance(unit, dict) and unit.get("crew") == slug]
+    if len(by_crew) > 1:
+        raise AmbiguousCrew(
+            f"{len(by_crew)} entries name crew {slug!r}: "
+            f"{', '.join(sorted(by_crew))}")
+    if by_crew:
+        return document[by_crew[0]]
+    unit = document.get(slug)
+    return unit if isinstance(unit, dict) else None
+
+
+def crew_entity(document: dict | None, slug: str) -> str | None:
+    """A crew's own `entity`, read from an already-fetched registry
+    `document` — never a fresh read of its own (§2.7 rule 1: "read from the
+    registry per request" is the caller's job, so the result reflects
+    whichever read the caller made). The entry is found with `find_crew_
+    entry`, so `AmbiguousCrew` propagates here too.
+
+    `None` when `document` is empty or absent (the registry has not loaded),
+    when no entry matches this crew (not yet registered), or when the entry
+    carries no `entity` — every one of those is "unassigned", read the same
+    way a crew nobody has assigned reads today."""
+    unit = find_crew_entry(document, slug)
+    if unit is None:
+        return None
+    entity = unit.get("entity")
+    return entity if isinstance(entity, str) else None
+
+
+def entity_owned_names(document: dict | None, entity: str) -> frozenset[str]:
+    """Every name — a crew's slug, alias or repository — whose owning entry
+    carries this `entity`, normalized the way `_claimed_names` normalizes
+    names (§2.7's narrowing paragraph: "the entity of the one registry entry
+    whose slug, alias or repository it is"). A crew's own `products` list
+    plays no part, matching the paragraph's own exclusion of it.
+
+    Read from an already-fetched `document`; `frozenset()` when there is
+    none."""
+    if not document:
+        return frozenset()
+    out: set[str] = set()
+    for slug, unit in document.items():
+        if not isinstance(slug, str) or slug.startswith("_"):
+            continue
+        if not isinstance(unit, dict) or unit.get("entity") != entity:
+            continue
+        for name in [slug, *(unit.get("aliases") or []),
+                     *(unit.get("repos") or [])]:
+            if isinstance(name, str) and name.strip():
+                out.add(name.strip().lower())
+    return frozenset(out)
+
+
+def narrow_products(products: frozenset[str], entity: str,
+                    document: dict | None) -> frozenset[str]:
+    """§2.7's product narrowing for a credential resolved to `entity`:
+    `products` intersected with the entity's own names
+    (`entity_owned_names`), by the same normalized match. `"*"` narrows to
+    that whole set outright, since the literal string `"*"` is never one of
+    the entity's own names and so would otherwise intersect to nothing."""
+    owned = entity_owned_names(document, entity)
+    if "*" in products:
+        return owned
+    return frozenset(p for p in products
+                     if isinstance(p, str) and p.strip().lower() in owned)
+
+
 def _ci_workflows_errors(repos: list, ci_workflows) -> list[str]:
     """Ported from agent-platform's `projects.ci_workflows_errors`, taking
     the row's own `repos` rather than re-deriving them from a unit dict."""
@@ -377,13 +557,26 @@ def _privacy_invariant_errors(row: dict) -> list[str]:
     return errors
 
 
-def build_crew_row(payload) -> tuple[str, dict]:
+def build_crew_row(payload, *, check_entity: bool = True,
+                    require_entity: bool = False) -> tuple[str, dict]:
     """The posted body, as `(slug, row)` — `row` in the same shape
     `replace()`'s document stores under `slug`, never carrying `slug` itself
     as a field. Raises `RegistrationRefused`, naming the field, on anything
     that would fail agent-platform's `crew_registration.build_row`. Ported
     rather than shared, in the order that module checks them, so a refusal
-    here names the same field a refusal there would."""
+    here names the same field a refusal there would.
+
+    `check_entity=False` skips the membership check against
+    `install_entities()` (so it never reads `INSTALL_RECORD`) while still
+    checking `entity`'s own shape. `patch_crew` passes it when a payload's
+    `entity` is carried over from the stored row rather than named by the
+    caller, so an edit that does not touch `entity` never re-judges it.
+
+    `require_entity=True` refuses a payload naming no `entity` (absent or
+    `None`), before `install_entities()` is read, so that refusal never
+    needs — and never names — the install's list. Only `register_crew`
+    passes it: an unassigned crew already in the table, which `patch_crew`
+    rebuilds from the stored row, must still build."""
     if not isinstance(payload, dict):
         raise RegistrationRefused("body must be a JSON object")
 
@@ -434,6 +627,11 @@ def build_crew_row(payload) -> tuple[str, dict]:
     if not isinstance(owner, str) or not owner.strip():
         raise RegistrationRefused("owner: must be a non-empty string")
 
+    github_owner = payload.get("github_owner")
+    if github_owner is not None and not (
+            isinstance(github_owner, str) and github_owner.strip()):
+        raise RegistrationRefused("github_owner: must be a non-empty string")
+
     aliases = payload.get("aliases", [])
     if not isinstance(aliases, list) or not all(isinstance(a, str) for a in aliases):
         raise RegistrationRefused("aliases: must be a list of strings")
@@ -465,6 +663,25 @@ def build_crew_row(payload) -> tuple[str, dict]:
     agent_prefix = payload.get("agent_prefix")
     if agent_prefix is not None and not isinstance(agent_prefix, str):
         raise RegistrationRefused("agent_prefix: must be a string")
+
+    # §6.8's entity paragraph: `require_entity` (only `register_crew` sets
+    # it) refuses a payload naming no `entity` outright, before
+    # `install_entities()` is read. Otherwise `None` — absent, or
+    # explicitly null — is left unassigned rather than refused;
+    # `install_entities()` is read only once a caller actually names one,
+    # so a write naming none never touches that file.
+    entity = payload.get("entity")
+    if entity is None:
+        if require_entity:
+            raise RegistrationRefused(
+                "entity: required, one of the install's entities")
+    else:
+        if not isinstance(entity, str):
+            raise RegistrationRefused(
+                f"entity: must be a string, got {entity!r}")
+        if check_entity and entity not in install_entities():
+            raise RegistrationRefused(
+                f"entity: {entity!r} is not one of the install's entities")
 
     raw_ci_workflows = payload.get("ci_workflows", {})
     ci_errors = _ci_workflows_errors(repos, raw_ci_workflows)
@@ -524,6 +741,10 @@ def build_crew_row(payload) -> tuple[str, dict]:
         row["private"] = True
     if agent_prefix:
         row["agent_prefix"] = agent_prefix
+    if github_owner:
+        row["github_owner"] = github_owner
+    if entity:
+        row["entity"] = entity
     if raw_ci_workflows:
         row["ci_workflows"] = {
             repo: list(files) for repo, files in raw_ci_workflows.items()}
@@ -630,6 +851,13 @@ def register_crew(ident: identity.Identity, payload, *, now=None) -> dict:
     """Add one crew to the registry. Returns the stored row, with `slug`,
     `updated_at` and `updated_by` included.
 
+    **`ENTITY` IS REQUIRED** (§6.8) — the one caller of `build_crew_row`
+    that passes `require_entity=True`, so a payload naming no `entity` is
+    refused before the install-entity membership check would even read
+    `INSTALL_RECORD`. `patch_crew` does not require it: an unassigned
+    crew's stored row has none, and this route is the only one a crew
+    passes through unassigned in the first place.
+
     **GATED ON `registry.write`, CHECKED FIRST** — before the payload's own
     shape, matching `crew_registry._require_write`'s placement ahead of
     every other check in its own mutating functions, so a caller lacking
@@ -652,6 +880,12 @@ def register_crew(ident: identity.Identity, payload, *, now=None) -> dict:
     run needs the table empty (`replace`'s docstring); refusing to register
     into that state rather than writing the row alone keeps `GET /registry`
     from answering with a single crew and nothing else.
+
+    **A BODY KEY OUTSIDE `_POST_FIELDS` (PLUS `slug`) IS REFUSED, NOT
+    DROPPED** (CQ·274) — checked here, before `build_crew_row` reads the
+    body at all, because that function only ever reads the keys it knows
+    and so cannot itself notice an extra one. `patch_crew` names the same
+    key the same way for the same reason.
     """
     if not identity.authorized(ident, "registry.write"):
         raise RegistrationForbidden(
@@ -660,7 +894,13 @@ def register_crew(ident: identity.Identity, payload, *, now=None) -> dict:
     if not isinstance(ident.actor, str) or len(ident.actor) > store.MAX_ACTOR:
         raise RegistrationRefused(
             f"actor must be a string of at most {store.MAX_ACTOR} characters")
-    slug, row = build_crew_row(payload)
+    if not isinstance(payload, dict):
+        raise RegistrationRefused("body must be a JSON object")
+    unknown = sorted(set(payload) - _POST_FIELDS - {"slug"})
+    if unknown:
+        raise RegistrationRefused(
+            f"{unknown[0]}: not a field this route accepts")
+    slug, row = build_crew_row(payload, require_entity=True)
     now_iso = _now_iso(now)
     conn = store.connect_rw()
     try:
@@ -726,11 +966,23 @@ def register_crew(ident: identity.Identity, payload, *, now=None) -> dict:
 # Every field `POST /registry/crews` takes from its payload, `slug` itself
 # excluded — this route never renames a crew, so `slug` is refused before
 # the declared-field check even runs (see `patch_crew`).
+#
+# **`reference_scope` IS DELIBERATELY NEVER ADDED HERE** (platform/decisions/
+# 0107, library's read-scope slice 1). It is never a field of a registry
+# row at all — it lives in its own table, `crew_reference_scopes`, set only
+# through `PUT`/`DELETE /registry/crews/{slug}/reference_scope`, gated on
+# `registry.scope` rather than `registry.write` — so the unknown-field
+# refusal below already answers a body naming it the same way it answers
+# any other field this route does not accept, and it must keep doing so: a
+# later widening of this set that added `reference_scope` would let a
+# `registry.write` holder set it, which is the operator-only act decision
+# 0107 reserves.
 _POST_FIELDS = frozenset({
     "display", "repos", "class", "kb", "lifecycle", "model_tier",
     "created_by", "owner", "aliases", "products", "dirs", "home_dir",
     "task_text_public", "private", "data_local", "agent_prefix",
-    "ci_workflows", "crew_cockpit", "note", "crew", "kb_project",
+    "ci_workflows", "crew_cockpit", "note", "crew", "kb_project", "entity",
+    "github_owner",
 })
 
 # The fields every stored row carries, ported from `build_crew_row`'s own
@@ -860,6 +1112,9 @@ OPERATOR_FIELDS = (
 
 # The declared field set `PATCH /registry/crews/{slug}` accepts in its body,
 # `slug` excluded (refused separately, before this set is even consulted).
+# `reference_scope` is in none of its three parts, for `_POST_FIELDS`'s own
+# reason above — this route's `unknown` check (below) refuses a body naming
+# it the same way it refuses any other field this route does not accept.
 DECLARED_PATCH_FIELDS = (
     _POST_FIELDS | frozenset(EXTRA_FIELDS) | frozenset(OPERATOR_FIELDS))
 
@@ -915,6 +1170,13 @@ def patch_crew(ident: identity.Identity, slug: str, payload, *,
             raise RegistrationRefused(
                 f"{field}: every stored row carries this field; it cannot "
                 f"be removed with null")
+    # §6.8: `entity` is not in `ALWAYS_CARRIED_FIELDS` — an unassigned crew
+    # genuinely has none — but a body may still not set it to `null`, so an
+    # assigned crew cannot be unassigned through this route.
+    if "entity" in payload and payload["entity"] is None:
+        raise RegistrationRefused(
+            "entity: cannot be set to null; an assigned crew cannot be "
+            "unassigned")
     for field, value in payload.items():
         if value is None or field not in EXTRA_FIELDS:
             continue
@@ -949,9 +1211,13 @@ def patch_crew(ident: identity.Identity, slug: str, payload, *,
         # The stored row alone first. A refusal there is about a value the
         # caller never sent, and `build_crew_row`'s message quotes that
         # value, so it is replaced by one naming only the field: a
-        # `registry.write` holder need not hold `registry.read`.
+        # `registry.write` holder need not hold `registry.read`. `entity`
+        # is excluded from this pass (`check_entity=False`): the stored
+        # row's own entity, unchanged by this patch, is not re-judged
+        # against the install's list, so a body naming no `entity` never
+        # reads `INSTALL_RECORD` even once the crew already carries one.
         try:
-            build_crew_row(rebuild_payload)
+            build_crew_row(rebuild_payload, check_entity=False)
         except RegistrationRefused as e:
             conn.rollback()
             field = str(e).split(":", 1)[0]
@@ -967,9 +1233,16 @@ def patch_crew(ident: identity.Identity, slug: str, payload, *,
                 rebuild_payload.pop(field, None)
             else:
                 rebuild_payload[field] = value
+        # The install's entity list is read here only when the caller's own
+        # body names `entity` — the value this patch would actually write,
+        # as opposed to one merely carried forward from the stored row.
         try:
-            _, merged_row = build_crew_row(rebuild_payload)
+            _, merged_row = build_crew_row(
+                rebuild_payload, check_entity="entity" in payload)
         except RegistrationRefused:
+            conn.rollback()
+            raise
+        except InstallEntitiesUnavailable:
             conn.rollback()
             raise
 

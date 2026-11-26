@@ -31,10 +31,13 @@ FIXED_HOME = "/srv/fixture-home"
 
 
 def _rendered(path: Path) -> dict:
+    # 60s, not 10s: see test_cert_expiry_check_plist.py's own _rendered for
+    # why — this exact call, on the exact same contention, is what timed out
+    # in CI run 42414818914.
     result = subprocess.run(
         [str(INSTALLER), "--internal-render-plist", str(path)],
         env={**os.environ, "HOME": FIXED_HOME},
-        capture_output=True, timeout=10, check=True)
+        capture_output=True, timeout=60, check=True)
     return plistlib.loads(result.stdout)
 
 

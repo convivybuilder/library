@@ -37,6 +37,13 @@ def db(tmp_path, monkeypatch):
     conn.close()
     monkeypatch.setattr(store, "DB_PATH", path)
     monkeypatch.setattr(store, "WRITES_ENABLED", True)
+    # No file here is a single-entity install (`install_entities()` ==
+    # `["default"]`), so a test below that registers with `entity:
+    # "default"` is judged against that deterministically, never against
+    # whatever `/opt/builder/install.json` happens to hold on the machine
+    # running this test.
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD",
+                        path.parent / "no-install-record.json")
     return path
 
 
@@ -223,6 +230,203 @@ def test_build_crew_row_accepts_a_private_crew_with_local_kb_and_no_kb_project()
     assert "kb_project" not in row
 
 
+# --- install_entities (CQ·261, §6.8's entity paragraph) -----------------------
+
+
+def test_no_install_record_is_the_default_entity(monkeypatch, tmp_path):
+    """No file at `INSTALL_RECORD` at all is a single-entity install —
+    `["default"]`, not a refusal."""
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD",
+                        tmp_path / "absent.json")
+    assert project_registry.install_entities() == ["default"]
+
+
+def test_an_install_record_with_no_entities_key_is_the_default_entity(
+        monkeypatch, tmp_path):
+    record = tmp_path / "install.json"
+    record.write_text(json.dumps({"library_account": "x"}))
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD", record)
+    assert project_registry.install_entities() == ["default"]
+
+
+def test_an_install_record_names_its_entities(monkeypatch, tmp_path):
+    record = tmp_path / "install.json"
+    record.write_text(json.dumps({"entities": ["acme", "beta"]}))
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD", record)
+    assert project_registry.install_entities() == ["acme", "beta"]
+
+
+def test_an_unreadable_install_record_is_unavailable(monkeypatch, tmp_path):
+    record = tmp_path / "install.json"
+    record.write_text(json.dumps({"entities": ["acme"]}))
+    record.chmod(0)
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD", record)
+    try:
+        with pytest.raises(project_registry.InstallEntitiesUnavailable):
+            project_registry.install_entities()
+    finally:
+        record.chmod(0o644)
+
+
+def test_an_install_record_that_is_not_valid_json_is_unavailable(
+        monkeypatch, tmp_path):
+    record = tmp_path / "install.json"
+    record.write_text("not json")
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD", record)
+    with pytest.raises(project_registry.InstallEntitiesUnavailable):
+        project_registry.install_entities()
+
+
+def test_an_install_record_that_is_not_a_json_object_is_unavailable(
+        monkeypatch, tmp_path):
+    record = tmp_path / "install.json"
+    record.write_text(json.dumps(["entities", "acme"]))
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD", record)
+    with pytest.raises(project_registry.InstallEntitiesUnavailable):
+        project_registry.install_entities()
+
+
+@pytest.mark.parametrize("entities", [
+    [], "acme", ["Acme"], ["1acme"], ["acme", "acme"], ["acme", 1],
+])
+def test_a_malformed_entities_value_is_unavailable(monkeypatch, tmp_path, entities):
+    record = tmp_path / "install.json"
+    record.write_text(json.dumps({"entities": entities}))
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD", record)
+    with pytest.raises(project_registry.InstallEntitiesUnavailable):
+        project_registry.install_entities()
+
+
+# --- entity, in build_crew_row (CQ·261, §6.8's entity paragraph) --------------
+
+
+def test_build_crew_row_omits_entity_when_not_given(monkeypatch, tmp_path):
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD",
+                        tmp_path / "absent.json")
+    slug, row = project_registry.build_crew_row(
+        {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"]})
+    assert "entity" not in row
+
+
+def test_build_crew_row_accepts_a_listed_entity(monkeypatch, tmp_path):
+    record = tmp_path / "install.json"
+    record.write_text(json.dumps({"entities": ["acme"]}))
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD", record)
+    slug, row = project_registry.build_crew_row(
+        {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"],
+         "entity": "acme"})
+    assert row["entity"] == "acme"
+
+
+def test_build_crew_row_refuses_an_unlisted_entity(monkeypatch, tmp_path):
+    record = tmp_path / "install.json"
+    record.write_text(json.dumps({"entities": ["acme"]}))
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD", record)
+    with pytest.raises(project_registry.RegistrationRefused, match="entity"):
+        project_registry.build_crew_row(
+            {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"],
+             "entity": "beta"})
+
+
+def test_build_crew_row_refuses_a_non_string_entity():
+    with pytest.raises(project_registry.RegistrationRefused, match="entity"):
+        project_registry.build_crew_row(
+            {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"],
+             "entity": 1})
+
+
+def test_build_crew_row_does_not_read_install_entities_when_entity_is_absent(
+        monkeypatch):
+    """A write naming no `entity` never reads the install record at all,
+    so it never 503s on a broken one."""
+    def _boom():
+        raise AssertionError("install_entities() was called")
+    monkeypatch.setattr(project_registry, "install_entities", _boom)
+    slug, row = project_registry.build_crew_row(
+        {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"]})
+    assert "entity" not in row
+
+
+def test_build_crew_row_raises_when_install_entities_is_unavailable(
+        monkeypatch, tmp_path):
+    record = tmp_path / "install.json"
+    record.write_text("not json")
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD", record)
+    with pytest.raises(project_registry.InstallEntitiesUnavailable):
+        project_registry.build_crew_row(
+            {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"],
+             "entity": "acme"})
+
+
+# --- require_entity (CQ·262, §6.8's entity paragraph takes effect) -----------
+
+
+def test_build_crew_row_refuses_no_entity_when_required():
+    with pytest.raises(project_registry.RegistrationRefused) as exc:
+        project_registry.build_crew_row(
+            {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"]},
+            require_entity=True)
+    assert str(exc.value) == "entity: required, one of the install's entities"
+
+
+def test_build_crew_row_refuses_a_null_entity_when_required():
+    with pytest.raises(project_registry.RegistrationRefused) as exc:
+        project_registry.build_crew_row(
+            {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"],
+             "entity": None},
+            require_entity=True)
+    assert str(exc.value) == "entity: required, one of the install's entities"
+
+
+def test_build_crew_row_does_not_read_install_entities_when_entity_is_required_and_absent(
+        monkeypatch):
+    """A missing `entity` is refused before `install_entities()` would be
+    read, so that refusal never 503s on a broken install record."""
+    def _boom():
+        raise AssertionError("install_entities() was called")
+    monkeypatch.setattr(project_registry, "install_entities", _boom)
+    with pytest.raises(project_registry.RegistrationRefused):
+        project_registry.build_crew_row(
+            {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"]},
+            require_entity=True)
+
+
+def test_build_crew_row_accepts_a_listed_entity_when_required(monkeypatch, tmp_path):
+    record = tmp_path / "install.json"
+    record.write_text(json.dumps({"entities": ["acme"]}))
+    monkeypatch.setattr(project_registry, "INSTALL_RECORD", record)
+    slug, row = project_registry.build_crew_row(
+        {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"],
+         "entity": "acme"},
+        require_entity=True)
+    assert row["entity"] == "acme"
+
+
+# --- entity_errors (load_project_registry.py's own check, CQ·261) ------------
+
+
+def test_entity_errors_is_empty_when_every_crew_names_a_listed_entity_or_none():
+    document = {"oldmill": {"entity": "acme"}, "quill": {}}
+    assert project_registry.entity_errors(document, ["acme"]) == []
+
+
+def test_entity_errors_names_a_crew_with_an_unlisted_entity():
+    document = {"oldmill": {"entity": "beta"}}
+    errors = project_registry.entity_errors(document, ["acme"])
+    assert len(errors) == 1
+    assert "oldmill" in errors[0] and "beta" in errors[0]
+
+
+def test_entity_errors_skips_underscore_entries():
+    document = {"_scopes": {"entity": "beta"}}
+    assert project_registry.entity_errors(document, ["acme"]) == []
+
+
+def test_entity_errors_treats_a_null_entity_as_unassigned_not_an_error():
+    document = {"oldmill": {"entity": None}}
+    assert project_registry.entity_errors(document, ["acme"]) == []
+
+
 # --- register_crew -------------------------------------------------------------
 
 
@@ -245,10 +449,20 @@ def _document(db):
         conn.close()
 
 
+def test_register_crew_refuses_no_entity(loaded_db):
+    with pytest.raises(project_registry.RegistrationRefused) as exc:
+        project_registry.register_crew(
+            ORCHESTRATOR,
+            {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"]})
+    assert str(exc.value) == "entity: required, one of the install's entities"
+    assert "harrow" not in _document(loaded_db)
+
+
 def test_register_crew_adds_a_public_crew(loaded_db):
     row = project_registry.register_crew(
         ORCHESTRATOR,
-        {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"]})
+        {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"],
+         "entity": "default"})
     assert row["slug"] == "harrow"
     assert row["updated_by"] == ACTOR
     assert _document(loaded_db)["harrow"]["display"] == "Harrow"
@@ -258,32 +472,71 @@ def test_register_crew_adds_a_private_crew(loaded_db):
     project_registry.register_crew(
         ORCHESTRATOR,
         {"slug": "quill", "display": "Quill", "repos": ["quill-app"],
-         "private": True, "kb": "local"})
+         "private": True, "kb": "local", "entity": "default"})
     assert _document(loaded_db)["quill"]["private"] is True
 
 
 def test_register_crew_refuses_a_private_crew_with_central_kb(loaded_db):
-    with pytest.raises(project_registry.RegistrationRefused):
+    with pytest.raises(project_registry.RegistrationRefused, match="private"):
         project_registry.register_crew(
             ORCHESTRATOR,
             {"slug": "quill", "display": "Quill", "repos": ["quill-app"],
-             "private": True})
+             "private": True, "entity": "default"})
     assert "quill" not in _document(loaded_db)
 
 
 def test_register_crew_refuses_a_private_crew_with_a_kb_project(loaded_db):
-    with pytest.raises(project_registry.RegistrationRefused):
+    with pytest.raises(project_registry.RegistrationRefused, match="kb_project"):
         project_registry.register_crew(
             ORCHESTRATOR,
             {"slug": "quill", "display": "Quill", "repos": ["quill-app"],
-             "private": True, "kb": "local", "kb_project": "quill"})
+             "private": True, "kb": "local", "kb_project": "quill",
+             "entity": "default"})
     assert "quill" not in _document(loaded_db)
+
+
+# --- github_owner, and refusing a body key POST does not declare (CQ·274) ---
+
+
+def test_register_crew_stores_github_owner(loaded_db):
+    import projects
+    row = project_registry.register_crew(
+        ORCHESTRATOR,
+        {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"],
+         "github_owner": "harrow-owner", "entity": "default"})
+    assert row["github_owner"] == "harrow-owner"
+    stored = _document(loaded_db)["harrow"]
+    assert stored["github_owner"] == "harrow-owner"
+    assert projects.repo_owner(stored, "harrow-app") == "harrow-owner"
+
+
+@pytest.mark.parametrize("field,value", [
+    ("repo_owners", {"harrow-app": "someone-else"}),
+    ("nonsense_field", "x"),
+    # platform/decisions/0107: `reference_scope` is never a registry-row
+    # field at all, set only through `PUT`/`DELETE /registry/crews/{slug}/
+    # reference_scope`, gated on `registry.scope` rather than
+    # `registry.write` — refused here the same way any other field this
+    # route does not accept is.
+    ("reference_scope", {"projects": ["oldmill"]})])
+def test_register_crew_refuses_a_field_post_does_not_declare(
+        loaded_db, field, value):
+    before = _rows(loaded_db)
+    with pytest.raises(project_registry.RegistrationRefused) as exc:
+        project_registry.register_crew(
+            ORCHESTRATOR,
+            {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"],
+             "entity": "default", field: value})
+    assert str(exc.value) == f"{field}: not a field this route accepts"
+    assert _rows(loaded_db) == before
+    assert "harrow" not in (_document(loaded_db) or {})
 
 
 @pytest.mark.parametrize("field,value", [
     ("slug", "oldmill"), ("aliases", ["mill"]), ("repos", ["oldmill-app"])])
 def test_register_crew_refuses_a_collision(loaded_db, field, value):
-    payload = {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"]}
+    payload = {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"],
+               "entity": "default"}
     if field != "slug":
         payload[field] = value
     else:
@@ -306,7 +559,8 @@ def test_register_crew_names_no_other_entry_when_the_registry_has_a_bad_kb_proje
     with pytest.raises(project_registry.RegistrationRefused) as exc:
         project_registry.register_crew(
             ORCHESTRATOR,
-            {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"]})
+            {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"],
+             "entity": "default"})
     assert "1 KB-project value" in str(exc.value)
     for leaked in ("oldmill", "Bad_Slug"):
         assert leaked not in str(exc.value)
@@ -318,7 +572,7 @@ def test_register_crew_names_no_other_entry_when_the_registry_has_a_bad_kb_proje
 def test_register_crew_refuses_a_private_crew_answering_to_a_public_name(
         loaded_db, field, value):
     payload = {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"],
-               "private": True, "kb": "local", field: value}
+               "private": True, "kb": "local", "entity": "default", field: value}
     with pytest.raises(project_registry.RegistrationCollision):
         project_registry.register_crew(ORCHESTRATOR, payload)
     assert "harrow" not in _document(loaded_db)
@@ -332,12 +586,13 @@ def test_register_crew_refuses_a_public_crew_a_private_row_already_answers_to(
     project_registry.register_crew(
         ORCHESTRATOR,
         {"slug": "quill", "display": "Quill", "repos": ["quill-app"],
-         "private": True, "kb": "local", private_field: private_value})
+         "private": True, "kb": "local", "entity": "default",
+         private_field: private_value})
     with pytest.raises(project_registry.RegistrationCollision) as exc:
         project_registry.register_crew(
             ORCHESTRATOR,
             {"slug": "harrow", "display": "Harrow Works",
-             "repos": ["harrow-app"]})
+             "repos": ["harrow-app"], "entity": "default"})
     # Word for word what a plain slug, alias or repo collision says, so the
     # wording cannot tell the caller that the claimant is private.
     assert str(exc.value) == "'harrow' is already claimed; pick a different name"
@@ -349,7 +604,8 @@ def test_register_crew_lets_two_private_crews_share_a_crew(loaded_db):
         project_registry.register_crew(
             ORCHESTRATOR,
             {"slug": slug, "display": slug.title(), "repos": [f"{slug}-app"],
-             "private": True, "kb": "local", "crew": "ink"})
+             "private": True, "kb": "local", "crew": "ink",
+             "entity": "default"})
     assert _document(loaded_db)["wick"]["crew"] == "ink"
 
 
@@ -371,7 +627,7 @@ def test_register_crew_lets_a_public_crew_share_an_existing_crew(loaded_db):
     row = project_registry.register_crew(
         ORCHESTRATOR,
         {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"],
-         "crew": "oldmill"})
+         "crew": "oldmill", "entity": "default"})
     assert row["crew"] == "oldmill"
 
 
@@ -379,7 +635,7 @@ def test_register_crew_stores_ci_workflows_for_its_own_repo(loaded_db):
     row = project_registry.register_crew(
         ORCHESTRATOR,
         {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"],
-         "ci_workflows": {"harrow-app": ["ci.yml"]}})
+         "ci_workflows": {"harrow-app": ["ci.yml"]}, "entity": "default"})
     assert row["ci_workflows"] == {"harrow-app": ["ci.yml"]}
 
 
@@ -392,7 +648,7 @@ def test_register_crew_refuses_bad_ci_workflows(loaded_db, ci_workflows):
         project_registry.register_crew(
             ORCHESTRATOR,
             {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"],
-             "ci_workflows": ci_workflows})
+             "ci_workflows": ci_workflows, "entity": "default"})
     assert str(exc.value).startswith("ci_workflows:")
     assert "harrow" not in _document(loaded_db)
 
@@ -409,7 +665,8 @@ def test_register_crew_refuses_on_an_empty_table(db):
     with pytest.raises(project_registry.RegistryNotLoaded):
         project_registry.register_crew(
             ORCHESTRATOR,
-            {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"]})
+            {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"],
+             "entity": "default"})
 
 
 def test_register_crew_never_replaces_an_existing_slug(loaded_db):
@@ -417,7 +674,7 @@ def test_register_crew_never_replaces_an_existing_slug(loaded_db):
         project_registry.register_crew(
             ORCHESTRATOR,
             {"slug": "oldmill", "display": "Old Mill, Again",
-             "repos": ["oldmill-app-2"]})
+             "repos": ["oldmill-app-2"], "entity": "default"})
     assert _document(loaded_db)["oldmill"]["repos"] == ["oldmill-app"]
 
 
@@ -426,7 +683,8 @@ def test_register_crew_refuses_while_writes_are_disabled(loaded_db, monkeypatch)
     with pytest.raises(store.WritesDisabled):
         project_registry.register_crew(
             ORCHESTRATOR,
-            {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"]})
+            {"slug": "harrow", "display": "Harrow", "repos": ["harrow-app"],
+             "entity": "default"})
     assert "harrow" not in _document(loaded_db)
 
 
@@ -634,3 +892,116 @@ def test_a_crew_field_holding_an_empty_map_is_still_a_field(db):
         project_registry.replace(
             {"oldmill": {"repos": []}}, actor="second", allow_populated=True)
     assert e.value.unnamed_fields == ["oldmill.repo_owners"]
+
+
+# --- crew_entity, entity_owned_names, narrow_products (CQ·264, §2.7) ---------
+
+
+def test_crew_entity_reads_an_assigned_crew():
+    document = {"oldmill": {"repos": [], "entity": "acme"}}
+    assert project_registry.crew_entity(document, "oldmill") == "acme"
+
+
+def test_crew_entity_is_none_for_an_unassigned_crew():
+    document = {"oldmill": {"repos": []}}
+    assert project_registry.crew_entity(document, "oldmill") is None
+
+
+def test_crew_entity_is_none_for_a_slug_the_document_holds_no_row_for():
+    assert project_registry.crew_entity({"oldmill": {"repos": []}},
+                                        "harrow") is None
+
+
+def test_crew_entity_is_none_for_an_empty_or_absent_document():
+    assert project_registry.crew_entity(None, "oldmill") is None
+    assert project_registry.crew_entity({}, "oldmill") is None
+
+
+def test_crew_entity_finds_an_entry_whose_crew_field_differs_from_its_slug():
+    """A credential's `crew` names a crew, and the registry records a
+    crew's name in each entry's `crew` field — not necessarily its slug
+    (CQ·264's `convivy-deck` case)."""
+    document = {"fixture-app": {"repos": [], "crew": "fixture",
+                                "entity": "acme"}}
+    assert project_registry.crew_entity(document, "fixture") == "acme"
+
+
+def test_crew_entity_falls_back_to_slug_when_no_entrys_crew_field_matches():
+    document = {"fixture-app": {"repos": [], "crew": "fixture",
+                                "entity": "acme"}}
+    assert project_registry.crew_entity(document, "fixture-app") == "acme"
+
+
+def test_crew_entity_refuses_two_entries_naming_the_same_crew():
+    document = {
+        "fixture-app": {"repos": [], "crew": "fixture", "entity": "acme"},
+        "fixture-app-2": {"repos": [], "crew": "fixture", "entity": "beta"},
+    }
+    with pytest.raises(project_registry.AmbiguousCrew):
+        project_registry.crew_entity(document, "fixture")
+
+
+def test_find_crew_entry_matches_by_crew_field_over_slug():
+    document = {"fixture-app": {"repos": [], "crew": "fixture"},
+               "fixture": {"repos": [], "crew": "someone-else"}}
+    assert project_registry.find_crew_entry(
+        document, "fixture") == {"repos": [], "crew": "fixture"}
+
+
+def test_find_crew_entry_ignores_underscore_prefixed_keys():
+    document = {"_meta": {"crew": "fixture"}}
+    assert project_registry.find_crew_entry(document, "fixture") is None
+
+
+def test_entity_owned_names_collects_slug_aliases_and_repos():
+    document = {
+        "oldmill": {"repos": ["oldmill-app"], "aliases": ["mill"],
+                   "entity": "acme"},
+        "harrow": {"repos": ["harrow-app"], "entity": "beta"},
+    }
+    assert project_registry.entity_owned_names(document, "acme") == {
+        "oldmill", "mill", "oldmill-app"}
+    assert project_registry.entity_owned_names(document, "beta") == {
+        "harrow", "harrow-app"}
+
+
+def test_entity_owned_names_normalizes_case_and_whitespace():
+    document = {"oldmill": {"repos": [" Oldmill-App "], "entity": "acme"}}
+    assert "oldmill-app" in project_registry.entity_owned_names(
+        document, "acme")
+
+
+def test_entity_owned_names_excludes_an_unassigned_crew():
+    document = {"oldmill": {"repos": []}}
+    assert project_registry.entity_owned_names(document, "acme") == frozenset()
+
+
+def test_entity_owned_names_ignores_a_crews_own_products_list():
+    """A crew's `products` list plays no part (§2.7's narrowing paragraph) —
+    only its slug, aliases and repos claim a name for its entity."""
+    document = {"oldmill": {"repos": [], "products": ["harrow"],
+                            "entity": "acme"}}
+    assert "harrow" not in project_registry.entity_owned_names(
+        document, "acme")
+
+
+def test_narrow_products_intersects_with_the_entitys_names():
+    document = {"oldmill": {"repos": [], "entity": "acme"},
+               "harrow": {"repos": [], "entity": "beta"}}
+    assert project_registry.narrow_products(
+        frozenset({"oldmill", "harrow", "unclaimed"}), "acme", document
+    ) == frozenset({"oldmill"})
+
+
+def test_narrow_products_on_a_wildcard_entry_yields_the_whole_owned_set():
+    document = {"oldmill": {"repos": [], "entity": "acme"},
+               "harrow": {"repos": [], "entity": "beta"}}
+    assert project_registry.narrow_products(
+        frozenset({"*"}), "acme", document) == frozenset({"oldmill"})
+
+
+def test_narrow_products_drops_a_product_no_entry_claims():
+    document = {"oldmill": {"repos": [], "entity": "acme"}}
+    assert project_registry.narrow_products(
+        frozenset({"oldmill", "nobody-claims-this"}), "acme", document
+    ) == frozenset({"oldmill"})

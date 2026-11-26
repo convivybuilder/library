@@ -1,5 +1,12 @@
 -r requirements.txt
 pytest==8.4.2
 pytest-xdist==3.8.0
+# ci.yml's test-selection pilot (the operator's ruling, 2026-11-07, relayed by the
+# Steward): selects which tests a pull request's pytest step runs.
+# --testmon-nocollect works with
+# pytest-xdist (-n 4) for selecting; recording new data under -n 4 crashes
+# (testmon/testmon_core.py's get_file hits an IndexError reading an xdist
+# worker's report), so the push-to-main job that records data runs serially.
+pytest-testmon==2.3.0
 httpx==0.28.1
 ruff==0.16.0

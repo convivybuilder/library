@@ -27,7 +27,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app as libapp
+import credential_binding
 import identity
+import library_cards
 import projects
 import protocol
 import reference
@@ -82,7 +84,9 @@ def _build_client(tmp_path, monkeypatch):
             parent_id TEXT, topics TEXT, maturity TEXT, specification TEXT,
             definition_of_done TEXT, prerequisites TEXT,
             model_choice TEXT, model_reason TEXT, model_set_by_client TEXT,
-            model_acting_human TEXT, model_set_at TEXT, found_during TEXT, item_key TEXT, short_description TEXT);
+            model_acting_human TEXT, model_set_at TEXT,
+            model_signing_certificate_sha256 TEXT,
+            found_during TEXT, item_key TEXT, short_description TEXT);
         CREATE TABLE issue_item_key_counters (
             scope_kind TEXT, scope_id TEXT, next_value INTEGER,
             PRIMARY KEY (scope_kind, scope_id));
@@ -2266,6 +2270,44 @@ def test_pr_state_pre_capture_row_serves_the_four_cq253_fields_as_null(client):
     assert pr["merged_at"] is None
 
 
+# --- pr-state latest: `labels` (CQ·268) -------------------------------------
+
+
+def test_pr_state_serves_labels_from_meta(client):
+    conn = _conn()
+    _insert_pr_state(conn, "sig_labels_hold", "fennick",
+                     _pr_meta(number=92, labels=["hold"]),
+                     ingested_at=_window_safe_ts(0))
+    conn.commit()
+    conn.close()
+    pr = client.get("/signals/pr-state", headers=_h()).json()["prs"][0]
+    assert pr["labels"] == ["hold"]
+
+
+def test_pr_state_serves_an_empty_label_list_as_empty(client):
+    conn = _conn()
+    _insert_pr_state(conn, "sig_labels_none", "fennick",
+                     _pr_meta(number=93, labels=[]),
+                     ingested_at=_window_safe_ts(0))
+    conn.commit()
+    conn.close()
+    pr = client.get("/signals/pr-state", headers=_h()).json()["prs"][0]
+    assert pr["labels"] == []
+
+
+def test_pr_state_pre_capture_row_serves_labels_as_null(client):
+    """A row captured before the capture wrote `labels` has no such key in
+    `meta`, and the route answers `null` rather than omitting the key."""
+    conn = _conn()
+    _insert_pr_state(conn, "sig_labels_old", "fennick", _pr_meta(number=94),
+                     ingested_at=_window_safe_ts(0))
+    conn.commit()
+    conn.close()
+    pr = client.get("/signals/pr-state", headers=_h()).json()["prs"][0]
+    assert "labels" in pr
+    assert pr["labels"] is None
+
+
 # --- ci-workflow-runs: the latest N `ci_workflow_run` rows per repo --------
 
 
@@ -3188,25 +3230,34 @@ def test_the_role_table_names_only_roles_resolve_can_produce(tmp_path, monkeypat
 
     `approved_client` is reachable too, but through the separate client-token
     file (ADR-0038) rather than through `kind` in this one — so the fixture
-    resolves one token from each file.
+    resolves one token from each file. `library_card` is reachable by
+    neither file at all — `_resolve_card` is the only producer, off a
+    `library_cards` row — so the fixture mints one and resolves its secret
+    (library/specs/library-card-credential-and-revocation-plan §2).
 
     **This is the test that catches a role added to the table and left
     unreachable**, which is why it grew a `customer_reader` entry rather than an
     exemption when that role landed, an `orchestrator` one the same way when
     that role landed, a `review_record_writer` one when that role landed,
-    and a `registrar` one when that role landed:
-    the point is that every name in `ROLE_CAPS` has a token shape that
-    produces it."""
+    a `registrar` one when that role landed, a `library_card` one the
+    same way when that role landed, a `reader` one when that role
+    landed, and a `scope_operator` one when that role landed: the point is
+    that every name in `ROLE_CAPS` has a way to produce it, a token shape
+    or otherwise."""
     toks = tmp_path / "t.json"
     toks.write_text(json.dumps({
         "plain": {"name": "a", "products": ["fennick"]},
         "sys": {"name": "b", "products": ["fennick"], "kind": "system"},
-        "reader": {"name": "d", "products": ["fennick"], "kind": "customer_reader"},
+        "custreader": {"name": "d", "products": ["fennick"],
+                       "kind": "customer_reader"},
         "orch": {"name": "e", "products": ["fennick"], "kind": "orchestrator"},
         "writer": {"name": "f", "products": ["fennick"],
                   "kind": "review_record_writer"},
         "registrar": {"name": "g", "products": ["fennick"], "kind": "registrar"},
         "wishful": {"name": "c", "products": ["fennick"], "kind": "human"},
+        "reader": {"name": "i", "products": ["fennick"], "kind": "reader"},
+        "scoper": {"name": "j", "products": ["fennick"],
+                  "kind": "scope_operator"},
     }))
     client_toks = tmp_path / "c.json"
     client_toks.write_text(json.dumps({
@@ -3214,9 +3265,33 @@ def test_the_role_table_names_only_roles_resolve_can_produce(tmp_path, monkeypat
     }))
     monkeypatch.setattr(identity, "TOKENS", toks)
     monkeypatch.setattr(identity, "CLIENT_TOKENS", client_toks)
+
+    card_db = tmp_path / "cards.db"
+    conn = sqlite3.connect(card_db)
+    conn.execute(
+        "CREATE TABLE library_cards (id TEXT PRIMARY KEY, actor TEXT, "
+        "product TEXT, item_id TEXT, slip_id TEXT UNIQUE, "
+        "protocol_version INTEGER, state TEXT, issued_at TEXT, "
+        "revoked_at TEXT, secret_sha256 TEXT UNIQUE, bound_machine TEXT, "
+        "crew TEXT, profile TEXT, revoked_cause TEXT, revoked_by TEXT, "
+        "revocation_detail TEXT)")
+    card_secret = "card.test-secret"
+    conn.execute(
+        "INSERT INTO library_cards (id, actor, product, item_id, slip_id, "
+        "protocol_version, state, issued_at, secret_sha256, bound_machine) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+        ("card_test", "h", "fennick", "task_a", "slip_test", 1,
+         library_cards.STATE_ACTIVE, "2026-01-01 00:00:00",
+         credential_binding.sha256_token(card_secret), "macbook"))
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(store, "DB_PATH", card_db)
+
     produced = {identity.resolve(f"Bearer {t}").kind
-                for t in ("plain", "sys", "reader", "orch", "writer",
-                          "registrar", "wishful", "orient")}
+                for t in ("plain", "sys", "custreader", "orch", "writer",
+                          "registrar", "wishful", "orient", "reader", "scoper")}
+    produced.add(identity.resolve(
+        f"Bearer {card_secret}", machine="macbook").kind)
     assert produced == set(identity.ROLE_CAPS), (
         "ROLE_CAPS names a role resolve() cannot produce, or vice versa")
     # And the wishful one is an agent, which is the fail-closed direction.
@@ -3251,7 +3326,8 @@ def kb(tmp_path, monkeypatch):
     rows = [
         ("platform/decisions/0022-library-repo", "platform/decisions/0022.md",
          "decision", "platform", "The Library gets its own repository", "current",
-         '["library","keel"]', "the Library is a service with its own storage"),
+         '["library","keel"]', "the Library is a service with its own storage",
+         '["library/decisions/**"]'),
         ("fennick/specs/guest-stay", "projects/fennick/specs/guest-stay.md",
          "spec", "fennick", "Guest stay flow", "current",
          # Mentions the search term ONLY in its body, so BM25's column weighting
@@ -3259,19 +3335,21 @@ def kb(tmp_path, monkeypatch):
          # outrank this one. Without a second match the ranking assertions pass
          # trivially on a single result.
          '["automations"]',
-         "the guest stay materializer calls the library once for its light pairing"),
+         "the guest stay materializer calls the library once for its light pairing",
+         '["fennick/specs/**"]'),
         ("platform/decisions/0009-retired", "platform/decisions/0009.md",
          "decision", "platform", "A retired decision about the library", "archived",
-         '["library"]', "superseded reasoning about the library nobody should read"),
+         '["library"]', "superseded reasoning about the library nobody should read",
+         '["library/decisions/**"]'),
     ]
-    for id_, ref, kind, proj, title, status, topics, body in rows:
+    for id_, ref, kind, proj, title, status, topics, body, applies_to in rows:
         conn.execute(
             "INSERT INTO docs (id, source_ref, kind, project, title, status, topics, "
-            "audience, body, last_reviewed, updated_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "audience, applies_to, body, last_reviewed, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             # An audience naming an agent role, so these are readable by an agent.
-            (id_, ref, kind, proj, title, status, topics, '["team","coder"]', body,
-             "2026-08-01", "2026-08-02"))
+            (id_, ref, kind, proj, title, status, topics, '["team","coder"]',
+             applies_to, body, "2026-08-01", "2026-08-02"))
     # Two documents behind the audience wall: one whose audience names only humans,
     # one that declares none at all. Both carry the search term, so a filter that
     # is absent or applied after the query shows up immediately.
@@ -3428,6 +3506,49 @@ def test_a_malformed_audience_row_does_not_500_reference_search(client, kb):
     assert "platform/specs/broken" not in {d["id"] for d in r.json()["documents"]}
 
 
+def test_reference_search_filters_on_applies_to_by_substring(client, kb):
+    """`?applies_to=decisions` matches any document whose array holds a
+    longer path carrying that text — the control is `fennick/specs/guest-
+    stay`, which carries the query term but a different `applies_to`."""
+    body = client.get("/reference/search?q=library&applies_to=decisions",
+                      headers=_h()).json()
+    ids = {d["id"] for d in body["documents"]}
+    assert ids == {"platform/decisions/0022-library-repo"}
+    assert "fennick/specs/guest-stay" not in ids
+
+
+def test_a_malformed_applies_to_row_does_not_500_reference_search(client, kb):
+    """The same guard `audience` carries, now on `applies_to`'s own clause
+    (`reference.applies_to_clause`). `json_each` raises `malformed JSON` on
+    an unparseable value, and one such row would take down the route for
+    every caller rather than for that document."""
+    conn = sqlite3.connect(kb)
+    conn.execute(
+        "INSERT INTO docs (id, source_ref, kind, project, title, status, topics, "
+        "audience, applies_to, body, last_reviewed, updated_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("platform/specs/broken-applies-to",
+         "projects/platform/specs/broken-applies-to.md", "spec", "platform",
+         "Broken applies_to", "current", '["library"]', '["team","coder"]',
+         "not-json", "a library document with an unparseable applies_to",
+         "2026-08-01", "2026-08-02"))
+    conn.execute("INSERT INTO docs_fts(rowid, id, title, body, topics) "
+                 "SELECT rowid, id, title, body, topics FROM docs "
+                 "WHERE id = 'platform/specs/broken-applies-to'")
+    conn.commit()
+    conn.close()
+    unfiltered = client.get("/reference/search?q=library", headers=_h())
+    assert unfiltered.status_code == 200
+    assert "platform/specs/broken-applies-to" in {
+        d["id"] for d in unfiltered.json()["documents"]}, (
+        "the bad row is not in the corpus, so the filtered call below proves nothing")
+    r = client.get("/reference/search?q=library&applies_to=decisions",
+                   headers=_h())
+    assert r.status_code == 200
+    assert "platform/specs/broken-applies-to" not in {
+        d["id"] for d in r.json()["documents"]}
+
+
 def test_an_all_stopword_query_returns_nothing_and_says_why(client, kb):
     """Returning the whole corpus unranked is the worse failure."""
     body = client.get("/reference/search?q=how do we", headers=_h()).json()
@@ -3453,7 +3574,8 @@ def test_reference_search_refuses_an_unrecognised_parameter(client, kb):
     assert r.status_code == 400
     assert r.json()["unknown"] == ["sort"]
     assert r.json()["supported"] == sorted(
-        ["audience", "kind", "limit", "offset", "project", "q", "status"])
+        ["applies_to", "audience", "kind", "limit", "offset", "project", "q",
+         "status"])
 
 
 def test_topics_carry_their_document_counts(client, kb):
@@ -3464,11 +3586,11 @@ def test_topics_carry_their_document_counts(client, kb):
     assert "automations" in topics
 
 
-def test_reference_topics_refuses_any_parameter(client, kb):
+def test_reference_topics_refuses_an_unrecognised_parameter(client, kb):
     r = client.get("/reference/topics?sort=newest", headers=_h())
     assert r.status_code == 400
     assert r.json()["unknown"] == ["sort"]
-    assert r.json()["supported"] == []
+    assert r.json()["supported"] == ["project"]
 
 
 def test_the_reference_routes_need_their_own_capability(client, kb, tmp_path, monkeypatch):
@@ -4042,8 +4164,9 @@ def test_the_two_deliberate_omissions_stay_omitted(client):
 def test_whoami_reports_the_callers_own_resolved_identity(client):
     body = client.get("/whoami", headers=_h()).json()
     assert body == {"actor": "fennick-agent", "kind": "agent",
-                    "products": ["fennick"],
-                    "capabilities": sorted(identity.ROLE_CAPS["agent"])}
+                    "products": ["fennick"], "entity": None,
+                    "capabilities": sorted(identity.ROLE_CAPS["agent"]),
+                    "crew": None, "profile": None}
 
 
 def test_whoami_reports_the_capabilities_the_role_table_grants(client):

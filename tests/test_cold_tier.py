@@ -626,3 +626,16 @@ def test_main_reports_a_refused_switch_and_runs_nothing(db, monkeypatch, capsys)
     assert "otheruser" in capsys.readouterr().err
     assert _hot_exists(db, "sig_old"), "nothing may have been moved"
     assert not _cold_exists("sig_old")
+
+
+def test_the_bosun_report_kinds_are_kept_unembedded_with_their_windows():
+    """library/decisions/0001 as amended by convivy/knowledge#1223: the Bosun's
+    four report kinds are read by job and time, so none is embedded, and each
+    keeps every version with the hot window that decision gives it."""
+    windows = {"cost-report": 30, "security-report": 90,
+               "warrant-report": 90, "activity-outcomes": 2}
+    for kind, days in windows.items():
+        assert kind in vectors.KEPT_NOT_EMBEDDED_SIGNAL_KINDS
+        assert kind not in vectors.EMBEDDED_SIGNAL_KINDS
+        assert kind not in vectors.DISCARDED_SIGNAL_KINDS
+        assert vectors.HOT_WINDOW_DAYS[kind] == days

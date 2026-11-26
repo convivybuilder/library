@@ -42,35 +42,43 @@ ORCHESTRATOR = identity.Identity(actor="co-library-test", kind="orchestrator")
 
 PHRASE = "zylofoam gasket"
 
-# id, kind, project, status, audience, topics, body. Every body carries
-# PHRASE so one search query reaches the whole corpus, and every id's own
-# project/kind/status/audience is chosen so the two profiles below each have
-# both a match and a non-match to narrow away.
+# id, kind, project, status, audience, topics, applies_to, body. Every body
+# carries PHRASE so one search query reaches the whole corpus, and every id's
+# own project/kind/status/audience is chosen so the two profiles below each
+# have both a match and a non-match to narrow away. `applies_to` singles out
+# `fennick/agents/coder` with its own path, so a filter on it narrows WITHIN
+# the bound profile and not just down to it.
 DOCS = [
-    ("fennick/agents/coder", "agent", "fennick", "current", ["daytime"], ["widgets"]),
-    ("fennick/agents/reviewer", "agent", "fennick", "current", [], ["widgets"]),
-    ("fennick/agents/draft-thing", "agent", "fennick", "draft", [], ["widgets"]),
+    ("fennick/agents/coder", "agent", "fennick", "current", ["daytime"],
+     ["widgets"], ["fennick/widgets/coder.py"]),
+    ("fennick/agents/reviewer", "agent", "fennick", "current", [],
+     ["widgets"], ["fennick/widgets/reviewer.py"]),
+    ("fennick/agents/draft-thing", "agent", "fennick", "draft", [],
+     ["widgets"], ["fennick/widgets/**"]),
     # Archived: excluded by the fennick/daytime profile's own rule (no explicit
     # `status`, so it defaults to `reference.DEFAULT_STATUSES`) even though
     # its project and kind match.
-    ("fennick/agents/archived-thing", "agent", "fennick", "archived", [], ["widgets"]),
+    ("fennick/agents/archived-thing", "agent", "fennick", "archived", [],
+     ["widgets"], ["fennick/widgets/**"]),
     # Right kind, wrong project — narrowed away by the fennick/daytime profile's
     # `project` rule.
-    ("bramwell/agents/other", "agent", "bramwell", "current", [], ["widgets"]),
+    ("bramwell/agents/other", "agent", "bramwell", "current", [],
+     ["widgets"], ["fennick/widgets/**"]),
     # Right project, wrong kind — narrowed away by the fennick/daytime profile's
     # `kind` rule.
-    ("fennick/skills/dataviz", "skill", "fennick", "current", [], ["widgets"]),
+    ("fennick/skills/dataviz", "skill", "fennick", "current", [],
+     ["widgets"], ["fennick/widgets/**"]),
     # The company/contractor profile's three cases: right audience, and two
     # kinds of wrong (a different audience; the right audience under the
     # wrong project is not represented since this is the only project it
     # pulls from, matching "a profile that admits company reference only for
     # one audience").
     ("company/reference/contractor-ok", "reference", "company", "current",
-     ["contractor"], ["policy"]),
+     ["contractor"], ["policy"], ["company/secret/**"]),
     ("company/reference/public", "reference", "company", "current",
-     ["public"], ["policy"]),
+     ["public"], ["policy"], ["company/secret/**"]),
     ("company/reference/other-audience", "reference", "company", "current",
-     ["other"], ["policy"]),
+     ["other"], ["policy"], ["company/secret/**"]),
 ]
 
 
@@ -122,17 +130,19 @@ def client(tmp_path, monkeypatch):
         CREATE TABLE docs (
             id TEXT PRIMARY KEY, source_ref TEXT, kind TEXT, project TEXT,
             title TEXT, status TEXT, topics TEXT, audience TEXT,
-            last_reviewed TEXT, updated_at TEXT, body TEXT, body_hash TEXT);
+            applies_to TEXT, last_reviewed TEXT, updated_at TEXT, body TEXT,
+            body_hash TEXT);
         CREATE VIRTUAL TABLE docs_fts USING fts5(
             id, title, body, topics, content='docs', content_rowid='rowid');
     """)
-    for doc_id, kind, project, status, audience, topics in DOCS:
+    for doc_id, kind, project, status, audience, topics, applies_to in DOCS:
         iconn.execute(
             "INSERT INTO docs (id, source_ref, kind, project, title, status, "
-            "topics, audience, body, last_reviewed, updated_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "topics, audience, applies_to, body, last_reviewed, updated_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (doc_id, f"{doc_id}.md", kind, project, f"title of {doc_id}",
              status, json.dumps(topics), json.dumps(audience),
+             json.dumps(applies_to),
              f"body of {doc_id}, the {PHRASE}", "2026-08-01", "2026-08-02"))
     iconn.execute("INSERT INTO docs_fts(rowid, id, title, body, topics) "
                  "SELECT rowid, id, title, body, topics FROM docs")
@@ -297,6 +307,22 @@ def test_topics_reach_matches_the_scoped_corpus(client):
     assert "policy" not in topics
 
 
+def test_topics_project_filter_narrows_within_the_bound_scope(client):
+    """`project=company` on a credential bound to `fennick/daytime`, which
+    never selects any `company` document — the filter must not reach past
+    the profile's own ceiling, even though `company/reference/*` carries
+    the `policy` topic for an unbound caller."""
+    r = client.get("/reference/topics", params={"project": "company"},
+                   headers=_h(BOUND_FENNICK))
+    assert r.status_code == 200
+    assert r.json()["topics"] == []
+
+    r = client.get("/reference/topics", params={"project": "fennick"},
+                   headers=_h(BOUND_FENNICK))
+    assert r.status_code == 200
+    assert {t["topic"] for t in r.json()["topics"]} == {"widgets"}
+
+
 # --- targeted cases named in the task -----------------------------------
 
 
@@ -340,6 +366,40 @@ def test_a_filter_outside_scope_narrows_to_nothing_rather_than_widening(client):
     assert r.json()["documents"] == []
 
 
+def test_an_applies_to_value_matching_only_out_of_scope_documents_returns_none(
+        client):
+    """`applies_to=company` matches every `company/reference/*` document's
+    own path, all three of them outside the fennick/daytime profile — the
+    filter must not reach past the profile's own ceiling to return them."""
+    r = client.get("/reference/documents", params={"applies_to": "company"},
+                   headers=_h(BOUND_FENNICK))
+    assert r.status_code == 200
+    assert r.json()["documents"] == []
+    assert r.json()["total"] == 0
+
+    r = client.get("/reference/search",
+                   params={"q": PHRASE, "applies_to": "company"},
+                   headers=_h(BOUND_FENNICK))
+    assert r.status_code == 200
+    assert r.json()["documents"] == []
+
+
+def test_an_applies_to_filter_narrows_within_the_bound_scope(client):
+    """`applies_to=coder.py` matches only `fennick/agents/coder`, which is
+    inside the fennick/daytime profile alongside documents the filter does
+    not match — narrowing within the ceiling, not merely down to it."""
+    r = client.get("/reference/documents", params={"applies_to": "coder.py"},
+                   headers=_h(BOUND_FENNICK))
+    assert r.status_code == 200
+    assert {d["id"] for d in r.json()["documents"]} == {"fennick/agents/coder"}
+
+    r = client.get("/reference/search",
+                   params={"q": PHRASE, "applies_to": "coder.py"},
+                   headers=_h(BOUND_FENNICK))
+    assert r.status_code == 200
+    assert {d["id"] for d in r.json()["documents"]} == {"fennick/agents/coder"}
+
+
 @pytest.mark.parametrize("token", [BOUND_EMPTY, BOUND_UNRESOLVED])
 def test_an_unresolvable_binding_gets_nothing_on_every_route(client, token):
     """A profile with no `include` rules (`BOUND_EMPTY`) and a profile naming
@@ -372,6 +432,12 @@ def test_an_unresolvable_binding_gets_nothing_on_every_route(client, token):
                           headers=_h(token)).status_code == 404
         assert client.post(f"/reference/documents/{doc_id}/checkout", json={},
                            headers=_h(token)).status_code == 404
+
+
+def test_whoami_reports_profile_for_a_profile_bound_credential(client):
+    body = client.get("/whoami", headers=_h(BOUND_FENNICK)).json()
+    assert body["profile"] == "fennick/daytime"
+    assert body["crew"] is None
 
 
 def test_an_unbound_credential_is_unaffected(client):

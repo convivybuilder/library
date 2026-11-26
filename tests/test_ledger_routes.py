@@ -98,24 +98,30 @@ def client(tmp_path, monkeypatch, vector_index):
     return TestClient(libapp.app)
 
 
-def set_caps(client, scope_id="library", **over):
+def set_caps(client, scope_id="library", *, protocol="1", **over):
     body = {"scope_kind": "project", "scope_id": scope_id,
            "acting_human": "operator"}
     body.update(over)
-    return client.put("/ledgers", headers=_orient(), json=body)
+    headers = {**_orient(), "Library-Protocol": protocol}
+    return client.put("/ledgers", headers=headers, json=body)
 
 
-def report(client, usd, *, token=AGENT, **over):
+def report(client, usd, *, token=AGENT, protocol=None, **over):
     body = {"product": "library", "source": "agentctl", "usd": usd}
     body.update(over)
     headers = {**H, "Authorization": f"Bearer {token}"}
+    if protocol is not None:
+        headers["Library-Protocol"] = protocol
     return client.post("/ledger-entries", headers=headers, json=body)
 
 
-def void(client, entry_id, **over):
+def void(client, entry_id, *, protocol=None, **over):
     body = {"acting_human": "operator"}
     body.update(over)
-    return client.post(f"/ledger-entries/{entry_id}/void", headers=_orient(),
+    headers = _orient()
+    if protocol is not None:
+        headers = {**headers, "Library-Protocol": protocol}
+    return client.post(f"/ledger-entries/{entry_id}/void", headers=headers,
                        json=body)
 
 
@@ -715,6 +721,185 @@ def test_a_hard_capped_ledger_with_no_soft_cap_refuses_the_checkout(client):
     r = checkout(client)
     assert r.status_code == 409
     assert r.json()["ledger"]["cap"] == "hard_cap"
+
+
+# --- the subscription cap: a separate threshold, read against the
+# non-enforceable total alone (platform/decisions/0109) ------------------------
+
+AT_1_4 = {"Library-Protocol": "1.4"}
+
+
+def test_subscription_cap_usd_is_refused_on_put_below_1_4(client):
+    r = client.put("/ledgers", headers=_orient(), json={
+        "scope_kind": "project", "scope_id": "library",
+        "subscription_cap_usd": 1, "acting_human": "operator"})
+    assert r.status_code == 400
+    assert "subscription_cap_usd" in r.json()["unknown"]
+    assert "Library-Protocol: 1.4" in r.json()["hint"]
+
+
+def test_subscription_cap_usd_is_set_read_and_cleared_through_put_and_get_at_1_4(
+        client):
+    r = client.put("/ledgers", headers={**_orient(), **AT_1_4}, json={
+        "scope_kind": "project", "scope_id": "library",
+        "subscription_cap_usd": 5, "acting_human": "operator"})
+    assert r.status_code == 200, r.text
+    assert r.json()["caps"]["subscription_cap_usd"] == 5
+
+    read = client.get("/ledgers", headers={**_agent(), **AT_1_4}).json()["ledgers"]
+    assert read[0]["caps"]["subscription_cap_usd"] == 5
+
+    cleared = client.put("/ledgers", headers={**_orient(), **AT_1_4}, json={
+        "scope_kind": "project", "scope_id": "library",
+        "subscription_cap_usd": None, "acting_human": "operator"})
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["caps"]["subscription_cap_usd"] is None
+    read_again = client.get(
+        "/ledgers", headers={**_agent(), **AT_1_4}).json()["ledgers"]
+    assert read_again[0]["caps"]["subscription_cap_usd"] is None
+
+
+def test_a_negative_subscription_cap_is_refused_on_put(client):
+    r = client.put("/ledgers", headers={**_orient(), **AT_1_4}, json={
+        "scope_kind": "project", "scope_id": "library",
+        "subscription_cap_usd": -1, "acting_human": "operator"})
+    assert r.status_code == 400
+
+
+def test_a_subscription_cap_is_invisible_below_1_4_even_once_set_and_crossed(
+        client):
+    """The whole point of the version gate: a ledger a human HAS given a
+    subscription cap, and whose cap has already been crossed, must still
+    answer a pre-1.4 caller with exactly what it answered before this cap
+    existed — the `caps` dict carries only its four original keys, and
+    `state` never reads `subscription_capped`."""
+    client.put("/ledgers", headers={**_orient(), **AT_1_4}, json={
+        "scope_kind": "project", "scope_id": "library",
+        "subscription_cap_usd": 1, "acting_human": "operator"})
+    report(client, 5, lane="subscription", token=SUBSCRIBER)
+
+    at_1_4 = client.get("/ledgers", headers={**_agent(), **AT_1_4}).json()
+    assert at_1_4["ledgers"][0]["caps"]["subscription_cap_usd"] == 1
+    assert at_1_4["ledgers"][0]["state"] == "subscription_capped"
+
+    below_1_4 = client.get("/ledgers", headers=_agent()).json()
+    assert "subscription_cap_usd" not in below_1_4["ledgers"][0]["caps"]
+    # `uncapped`, not `ok`: this ledger carries no warn/soft/hard cap at
+    # all, and `store.ledger_state` — what a pre-1.4 caller reads — never
+    # looks at the subscription axis to decide that.
+    assert below_1_4["ledgers"][0]["state"] == "uncapped"
+
+
+def test_a_subscription_capped_ledger_refuses_the_checkout(client):
+    set_caps(client, subscription_cap_usd=1, protocol="1.4")
+    r = report(client, 5, lane="subscription", token=SUBSCRIBER, protocol="1.4")
+    assert r.status_code == 200, r.text
+    assert r.json()["crossed"] == "subscription_cap"
+    assert r.json()["state"] == "subscription_capped"
+    assert r.json()["cards_revoked"] is None
+    co = checkout(client)
+    assert co.status_code == 409
+    body = co.json()
+    assert body["ledger"]["cap"] == "subscription_cap"
+    assert body["ledger"]["cap_usd"] == 1
+    assert body["ledger"]["total_usd"] == 5
+
+
+def test_a_subscription_cap_alone_does_not_make_a_gateway_report_refuse(client):
+    """The enforceable total never joins the subscription total — a gateway
+    report under the subscription cap's figure must not refuse checkout."""
+    set_caps(client, subscription_cap_usd=1, protocol="1.4")
+    report(client, 1000, lane="gateway")
+    assert checkout(client).status_code == 200
+
+
+def test_a_gateway_hard_cap_crossing_is_not_shadowed_by_a_subscription_cap(client):
+    """Whichever axis is already refusing wins — `_refuse_on_capped_ledger`
+    checks the enforceable axis first and only falls through to the
+    subscription check when it found nothing."""
+    set_caps(client, hard_cap_usd=10, subscription_cap_usd=1, protocol="1.4")
+    report(client, 10, lane="gateway")
+    r = checkout(client)
+    assert r.status_code == 409
+    assert r.json()["ledger"]["cap"] == "hard_cap"
+
+
+def test_a_subscription_crossing_is_absent_from_a_pre_1_4_spend_response(client):
+    """A spend report below 1.4 answers what it answered before the
+    subscription cap existed: `crossed` is null and `state` is
+    `store.ledger_state`'s own answer. The crossing still refuses checkout,
+    since enforcement is not a response shape."""
+    set_caps(client, subscription_cap_usd=1, protocol="1.4")
+    r = report(client, 5, lane="subscription", token=SUBSCRIBER)
+    assert r.status_code == 200, r.text
+    assert r.json()["crossed"] is None
+    assert r.json()["state"] == "uncapped"
+    assert checkout(client).status_code == 409
+
+
+def test_a_void_reports_the_subscription_axis_only_from_1_4(client):
+    """Voiding a gateway entry on a ledger whose subscription cap is reached
+    leaves it subscription-capped. A 1.4 caller is told so; a pre-1.4 caller
+    gets `store.ledger_state`'s answer, as before."""
+    set_caps(client, subscription_cap_usd=1, protocol="1.4")
+    report(client, 5, lane="subscription", token=SUBSCRIBER)
+    first = report(client, 2, lane="gateway", dedup_key="gw-1").json()["id"]
+    second = report(client, 2, lane="gateway", dedup_key="gw-2").json()["id"]
+    at_1_4 = void(client, first, protocol="1.4")
+    assert at_1_4.status_code == 200, at_1_4.text
+    assert at_1_4.json()["state"] == "subscription_capped"
+    below = void(client, second)
+    assert below.status_code == 200, below.text
+    assert below.json()["state"] == "uncapped"
+
+
+def test_a_pre_1_4_cap_save_keeps_the_stored_subscription_cap(client):
+    """Orient's caps form sends `Library-Protocol: 1` with the four older
+    caps alone. That save must not erase a subscription cap set at 1.4."""
+    set_caps(client, subscription_cap_usd=3, protocol="1.4")
+    r = set_caps(client, warn_usd=1, soft_cap_usd=2, hard_cap_usd=4,
+                 per_run_cap_usd=1)
+    assert r.status_code == 200, r.text
+    read = client.get("/ledgers", headers={**_agent(), **AT_1_4}).json()
+    assert read["ledgers"][0]["caps"]["subscription_cap_usd"] == 3
+    assert read["ledgers"][0]["caps"]["hard_cap_usd"] == 4
+
+
+def test_a_1_4_save_that_omits_the_subscription_cap_keeps_it(client):
+    set_caps(client, subscription_cap_usd=3, protocol="1.4")
+    set_caps(client, hard_cap_usd=4, protocol="1.4")
+    read = client.get("/ledgers", headers={**_agent(), **AT_1_4}).json()
+    assert read["ledgers"][0]["caps"]["subscription_cap_usd"] == 3
+
+
+def test_put_below_1_4_still_ignores_a_name_it_does_not_read(client):
+    """Before 1.4 this route ignored any name it did not read, and a minor
+    never changes the answer to a request that does not use it."""
+    r = set_caps(client, hard_cap_usd=4, note="anything")
+    assert r.status_code == 200, r.text
+
+
+def test_subscription_cap_crossing_writes_exactly_one_signal_for_the_day(client):
+    set_caps(client, subscription_cap_usd=10, protocol="1.4")
+    first = report(client, 6, lane="subscription", token=SUBSCRIBER,
+                   protocol="1.4")
+    assert first.json()["crossed"] is None
+    second = report(client, 6, lane="subscription", token=SUBSCRIBER,
+                    dedup_key="sub-2", protocol="1.4")
+    assert second.json()["crossed"] == "subscription_cap"
+    third = report(client, 1, lane="subscription", token=SUBSCRIBER,
+                   dedup_key="sub-3", protocol="1.4")
+    assert third.json()["crossed"] is None
+
+    conn = store.connect()
+    try:
+        rows = conn.execute(
+            "SELECT COUNT(*) c FROM signals WHERE kind = 'ledger.threshold-crossed'"
+        ).fetchone()
+        count = rows["c"]
+    finally:
+        conn.close()
+    assert count == 1
 
 
 # --- every ledger is keyed by its registry project, never by a repository ----

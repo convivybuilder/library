@@ -113,7 +113,8 @@ def _parse(value):
 
 
 def mint(conn, *, item_id: str, product: str, claim_owner_label: str, now=None,
-         grant: dict | None = None, crew: str | None = None) -> str:
+         grant: dict | None = None, crew: str | None = None,
+         entity: str | None = None) -> str:
     """Insert a new call slip for `item_id` and return its id.
 
     `expires_at` is computed and written HERE, once. Unlike `lease.expires_at`,
@@ -134,16 +135,23 @@ def mint(conn, *, item_id: str, product: str, claim_owner_label: str, now=None,
     §3, CQ·210): a checkout made under a crewless credential mints a
     crewless slip, which is today's behaviour unchanged. `library_cards.issue`
     reads this off the redeemed slip and copies it onto the card it mints.
+
+    **`entity` is the checkout credential's own `ident.entity`, the same
+    way and never a request body field** (contract §2.7, CQ·265): "a card
+    records the entity of the credential whose checkout minted its slip".
+    `library_cards.issue` reads this off the redeemed slip too, alongside
+    `crew`.
     """
     now = now or _dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None)
     slip_id = f"slip_{new_ulid()}"
     expires_at = now + _dt.timedelta(seconds=TTL_SECONDS)
     conn.execute(
         "INSERT INTO call_slips (id, item_id, product, claim_owner_label, "
-        "issued_at, expires_at, grant_json, crew) VALUES (?,?,?,?,?,?,?,?)",
+        "issued_at, expires_at, grant_json, crew, entity) "
+        "VALUES (?,?,?,?,?,?,?,?,?)",
         (slip_id, item_id, product, claim_owner_label, now.isoformat(" "),
          expires_at.isoformat(" "),
-         json.dumps(grant) if grant is not None else None, crew))
+         json.dumps(grant) if grant is not None else None, crew, entity))
     return slip_id
 
 

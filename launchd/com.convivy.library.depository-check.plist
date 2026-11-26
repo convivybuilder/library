@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <!-- A TEMPLATE, NOT A LOADABLE PLIST: every path under the installing
+       user's home carries bin/install-library's home placeholder, and
+       launchd does not expand it. Never copy this file raw. Render it
+       through that script's internal render entry point; the comment
+       above that entry point gives the exact command. -->
+<dict>
+  <key>Label</key>
+  <string>com.convivy.library.depository-check</string>
+  <!-- DEPLOY-PINNED, the same rule every sibling plist in this directory
+       follows (platform/decisions/0059 rule 1): a timer invokes the check
+       from the deploy area, never the working checkout, because nobody is
+       testing anything when launchd fires this unattended.
+       depository_tier.py is exported into ~/.local/deploy/library by
+       bin/install-library like every other tracked file, so it lands here
+       automatically on the next install — this file only names the
+       deploy-area path, it does not arrange for the script to be there.
+
+       BIN/INSTALL-LIBRARY DOES NOT INSTALL OR LOAD IT. Rendering it into
+       ~/Library/LaunchAgents and loading it is the operator's own step
+       (library/specs/archives-depository.md slice 5, deploy step 3),
+       the same as depository.plist and cold-tier.plist. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>@@LIBRARY_HOME@@/.local/deploy/library/.venv/bin/python3</string>
+    <string>@@LIBRARY_HOME@@/.local/deploy/library/depository_tier.py</string>
+    <string>--check</string>
+  </array>
+  <!-- The check flag re-verifies every sealed volume end to end against
+       the device and records `last_checked_at`/`last_check_result` through
+       `LIBRARY_DB` alone — it never touches `cold`, the vector index or a
+       blob at RUN time, but `depository_tier.py` imports `blobs.py` and
+       `vectors.py` at MODULE load, and both resolve their own database
+       variable at import with no default (`blobs.resolve_blob_dir`,
+       `vectors.resolve_vectors_db_path`), so this plist still carries
+       every database variable `depository.plist` does — omitting one
+       would fail this job's very first import on every scheduled run.
+       The device directory comes from the one-line file
+       `LIBRARY_DEPOSITORY_DIR_FILE` names, the same file the service's own
+       plist and depository.plist name (slice 0); until it exists, an
+       unconfigured depository reads as a no-op rather than a refusal to
+       start. -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>@@LIBRARY_HOME@@</string>
+    <key>LIBRARY_DB</key>
+    <string>@@LIBRARY_HOME@@/.library/library.db</string>
+    <key>LIBRARY_COLD_DB</key>
+    <string>@@LIBRARY_HOME@@/.library/cold.db</string>
+    <key>LIBRARY_VECTORS_DB</key>
+    <string>@@LIBRARY_HOME@@/.library/vectors.db</string>
+    <key>LIBRARY_BLOB_DIR</key>
+    <string>@@LIBRARY_HOME@@/.library/blobs</string>
+    <key>LIBRARY_WRITES_ENABLED</key>
+    <string>1</string>
+    <key>LIBRARY_DEPOSITORY_DIR_FILE</key>
+    <string>@@LIBRARY_HOME@@/.library/depository-dir</string>
+    <key>LIBRARY_DEPOSITORY_KEY_FILE</key>
+    <string>@@LIBRARY_HOME@@/.library/depository.key</string>
+    <key>LIBRARY_DEPOSITORY_CACHE_DIR</key>
+    <string>@@LIBRARY_HOME@@/.library/depository-cache</string>
+  </dict>
+  <key>WorkingDirectory</key>
+  <string>@@LIBRARY_HOME@@/.local/deploy/library</string>
+  <!-- A sweep, not a server: RunAtLoad picks up whatever the last run
+       missed as soon as the job loads; StartCalendarInterval on Day 1
+       repeats it monthly after that — the plan's own cadence
+       (library/specs/archives-depository.md slice 5: "run monthly
+       (StartCalendarInterval Day 1)"), the same mechanism discard-sweep's
+       own calendar-keyed schedule uses, for the same reason: this check
+       has no restart-catch-up urgency a poll would buy, only a monthly
+       verification duty. No KeepAlive — a run that exits (0 or 1) is
+       expected to exit. -->
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Day</key>
+    <integer>1</integer>
+    <key>Hour</key>
+    <integer>4</integer>
+    <key>Minute</key>
+    <integer>10</integer>
+  </dict>
+  <!-- ~/.library is the Library's own external state area, never the
+       deploy area, which an atomic install swap replaces wholesale and
+       would destroy a log living inside it. -->
+  <key>StandardOutPath</key>
+  <string>@@LIBRARY_HOME@@/.library/depository-check.log</string>
+  <key>StandardErrorPath</key>
+  <string>@@LIBRARY_HOME@@/.library/depository-check.log</string>
+</dict>
+</plist>

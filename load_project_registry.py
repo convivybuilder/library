@@ -83,9 +83,12 @@ EXIT_WOULD_REMOVE = 4
 def _load_document(path: str) -> dict:
     """Open, parse and validate `path` as a registry document: the same
     checks `projects.py`'s own read applies (the file must open and parse
-    as JSON) plus `project_registry.validate_document`'s shape check.
-    Raises `SystemExit` naming the problem, rather than letting a caller
-    see a traceback for a file this command cannot use."""
+    as JSON) plus `project_registry.validate_document`'s shape check and,
+    once a crew in the file names an `entity`, that every one it names is
+    in the install's list (§6.8's entity paragraph, CQ·261) — a crew
+    naming none loads unassigned. Raises `SystemExit` naming the problem,
+    rather than letting a caller see a traceback for a file this command
+    cannot use; exit 1, the same code every other refusal here uses."""
     try:
         with open(path) as f:
             raw = json.load(f)
@@ -99,6 +102,18 @@ def _load_document(path: str) -> dict:
         project_registry.validate_document(raw)
     except project_registry.InvalidRegistryDocument as e:
         raise SystemExit(f"load_project_registry: {e}") from e
+    names_entity = any(
+        isinstance(unit, dict) and unit.get("entity") is not None
+        for slug, unit in raw.items()
+        if not slug.startswith("_"))
+    if names_entity:
+        try:
+            entities = project_registry.install_entities()
+        except project_registry.InstallEntitiesUnavailable as e:
+            raise SystemExit(f"load_project_registry: {e}") from e
+        errors = project_registry.entity_errors(raw, entities)
+        if errors:
+            raise SystemExit("load_project_registry: " + "; ".join(errors))
     return raw
 
 

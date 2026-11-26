@@ -239,11 +239,13 @@ def reading():
 # network of its own to time out first.
 GIT_LOG_TIMEOUT_SECONDS = 10
 
-# `%x1e`/`%x1f` are the ASCII record and unit separators, not a literal NUL
-# (`%x00`): a NUL cannot survive inside an argv string at all — it is the C
-# string terminator `execve` itself stops reading at — so it could never
-# delimit commits inside a `--format` argument the way these two bytes can.
-_GIT_LOG_FORMAT = "%x1e%H%x1f%ct%x1f%s"
+# NUL delimits the fields, because a commit's subject and committer time are
+# whatever its author wrote, and `reference_sync.fetch_bundle` admits commits a
+# less-trusted account built by hand. `%x00` is plain text in the argument, which
+# git expands in its output, and `%s` ends at any NUL inside a message, so no
+# field can hold the delimiter. Paths from `--name-status` are quoted by git.
+# The output is an empty string, then four fields per commit.
+_GIT_LOG_FORMAT = "%x00%H%x00%ct%x00%s%x00"
 _GIT_STATUS_LINE = re.compile(r"^([AMD])\t(.+)$")
 
 # `--no-renames` on the `git log` call below turns every rename into a
@@ -283,23 +285,29 @@ def _unsafe_project_for_pathspec(project: str) -> bool:
     return ".." in project or project.startswith(":") or "/" in project
 
 
+def _committed_at(epoch: str) -> str | None:
+    """`%ct` as ISO UTC, or `None` for a time no datetime can hold. A commit
+    built by hand reaches here with `%ct` empty or past year 9999."""
+    try:
+        return store._iso(_dt.datetime.fromtimestamp(
+            int(epoch), tz=_dt.timezone.utc))
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def _parse_git_log(output: str) -> list[dict]:
     """`output` (`_GIT_LOG_FORMAT` plus `--name-status`) as one dict per
-    commit: `commit`, `committed_at` (ISO UTC), `subject`, and `files` — a
-    `(status, path)` pair per line `--name-status` printed, restricted to
-    `A`/`M`/`D` (see `GIT_STATUS_NAMES`).
+    commit: `commit`, `committed_at` (ISO UTC, or `None`), `subject`, and
+    `files` — a `(status, path)` pair per line `--name-status` printed,
+    restricted to `A`/`M`/`D` (see `GIT_STATUS_NAMES`).
     """
     commits = []
-    for chunk in output.split("\x1e"):
-        if not chunk:
-            continue
-        header, _, rest = chunk.partition("\n")
-        sha, epoch, subject = header.split("\x1f", 2)
+    fields = output.split("\0")[1:]
+    for i in range(0, len(fields), 4):
+        sha, epoch, subject, rest = fields[i:i + 4]
         files = [(m.group(1), m.group(2)) for line in rest.split("\n")
                  if (m := _GIT_STATUS_LINE.match(line))]
-        committed_at = store._iso(_dt.datetime.fromtimestamp(
-            int(epoch), tz=_dt.timezone.utc))
-        commits.append({"commit": sha, "committed_at": committed_at,
+        commits.append({"commit": sha, "committed_at": _committed_at(epoch),
                         "subject": subject, "files": files})
     return commits
 
@@ -335,7 +343,9 @@ def commit_history(project: str, *, limit: int, offset: int) -> list[dict]:
             "--name-status", f"--format={_GIT_LOG_FORMAT}", f"-n{limit}",
             f"--skip={offset}", "origin/main", "--", pathspec]
     try:
-        result = subprocess.run(argv, capture_output=True, text=True,
+        # `errors="replace"`: a commit's message is bytes in no promised encoding.
+        result = subprocess.run(argv, capture_output=True, encoding="utf-8",
+                                errors="replace",
                                 timeout=GIT_LOG_TIMEOUT_SECONDS, check=False)
     except subprocess.TimeoutExpired:
         print(f"library: git log timed out after {GIT_LOG_TIMEOUT_SECONDS}s "
@@ -477,6 +487,32 @@ def audience_clause(count: int, *, expr: str = "audience") -> str:
             f"(CASE WHEN json_type({expr}) = 'array' "
             f"THEN EXISTS (SELECT 1 FROM json_each({expr}) je "
             f"WHERE je.value IN ({placeholders})) ELSE 0 END) ELSE 0 END")
+
+
+def applies_to_clause(expr: str = "applies_to") -> str:
+    """`audience_clause`'s own guarded shape, substring rather than equality:
+    a row matches when any element of `expr`'s JSON array contains the bound
+    value — one placeholder, always, so unlike `audience_clause` this takes
+    no `count` — reproducing agent-platform's `bin/mcp-kb-server` `kb_search`
+    `applies_to` filter (`EXISTS (SELECT 1 FROM json_each(applies_to) je
+    WHERE je.value LIKE ?)`).
+
+    **GUARDED FOR THE SAME REASON `audience_clause` IS**: `applies_to` is
+    `reference_admission.LIST_FIELDS`' member, written by the `knowledge`
+    repository rather than this service, and `json_each` raises `malformed
+    JSON` on a non-NULL, non-parseable value — one such row would 500 this
+    filter for every caller rather than for that document alone.
+
+    **THE CALLER ESCAPES THE VALUE, NOT THIS FUNCTION.** `LIKE`'s own
+    wildcards, `%` and `_`, have to be escaped in the bound value before it
+    reaches the placeholder below — `app.py`'s `_applies_to_like` does that
+    — so a literal one in the caller's value matches itself rather than
+    acting as a wildcard. This function only guards the column's shape.
+    """
+    return (f"CASE WHEN json_valid({expr}) THEN "
+            f"(CASE WHEN json_type({expr}) = 'array' "
+            f"THEN EXISTS (SELECT 1 FROM json_each({expr}) je "
+            f"WHERE je.value LIKE ? ESCAPE '\\') ELSE 0 END) ELSE 0 END")
 
 
 # ---------------------------------------------------------------------------

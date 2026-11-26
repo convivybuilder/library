@@ -56,6 +56,144 @@ def watch(tmp_path, monkeypatch):
     return _load_module()
 
 
+# --- _github_owner_repo: github.com (https, scp) vs. everything
+# else, including the file:// "origin" every other test here would use if
+# it ever reached a real git call (it never does — see the module
+# docstring). ----------------------------------------------------------------
+
+
+def test_github_owner_repo_reads_the_https_form(watch):
+    assert watch._github_owner_repo("https://github.com/convivy/library.git") == "convivy/library"
+
+
+def test_github_owner_repo_reads_the_https_form_without_the_git_suffix(watch):
+    assert watch._github_owner_repo("https://github.com/convivy/library") == "convivy/library"
+
+
+def test_github_owner_repo_reads_the_scp_form(watch):
+    assert watch._github_owner_repo("git@github.com:convivy/library.git") == "convivy/library"
+
+
+def test_github_owner_repo_strips_a_trailing_slash(watch):
+    assert watch._github_owner_repo("https://github.com/convivy/library/") == "convivy/library"
+
+
+def test_github_owner_repo_strips_a_trailing_slash_after_dot_git(watch):
+    assert watch._github_owner_repo("https://github.com/convivy/library.git/") == "convivy/library"
+
+
+def test_github_owner_repo_is_none_for_a_different_host(watch):
+    assert watch._github_owner_repo("https://gitlab.com/convivy/library.git") is None
+
+
+def test_github_owner_repo_is_none_for_a_local_path(watch):
+    assert watch._github_owner_repo("/srv/convivy/origin.git") is None
+
+
+def test_github_owner_repo_is_none_for_a_file_url(watch):
+    assert watch._github_owner_repo("file:///tmp/origin.git") is None
+
+
+def test_github_owner_repo_is_none_for_a_bare_github_host_with_no_path(watch):
+    assert watch._github_owner_repo("https://github.com/") is None
+
+
+def test_github_owner_repo_is_none_for_too_many_path_segments(watch):
+    assert watch._github_owner_repo("https://github.com/convivy/library/extra") is None
+
+
+# --- fetch_origin_main: routes through agentctl for a github.com origin,
+# plain git otherwise, and never falls back to an ambient credential on a
+# failed mint or a missing agentctl. Every case stubs watch._git and
+# watch._run directly — this file never runs a real git fetch or a real
+# agentctl (see the module docstring). ---------------------------------------
+
+
+class _OriginCP:
+    def __init__(self, url):
+        self.returncode = 0
+        self.stdout = url + "\n"
+
+
+def _origin_stub(url):
+    """A `watch._git` stand-in answering `remote get-url origin` with `url`
+    and `show-ref --verify --quiet refs/stash` (the stash hint's own probe,
+    run on every fetch failure) as "no such ref" — both through the same
+    signature `_git` actually has, keyword `timeout_s` included."""
+    def _git(*args, timeout_s=None):
+        if args[:2] == ("remote", "get-url"):
+            return _OriginCP(url)
+        return _CP(1)
+    return _git
+
+
+def test_fetch_origin_main_uses_plain_git_for_a_non_github_origin(watch, monkeypatch):
+    captured = {}
+    monkeypatch.setattr(watch, "_git", lambda *a: _OriginCP("/srv/origin.git"))
+    monkeypatch.setattr(watch, "_run", lambda argv, timeout_s, cwd=None: (
+        captured.update(argv=argv, cwd=cwd), _CP(0))[1])
+    watch.fetch_origin_main()
+    assert captured["argv"] == ["git", "-C", str(watch.REPO_DIR), "fetch", "origin", "main", "--quiet"]
+    assert captured["cwd"] is None
+
+
+def test_fetch_origin_main_routes_through_agentctl_for_a_github_origin(watch, monkeypatch):
+    captured = {}
+    monkeypatch.setattr(watch, "_git", lambda *a: _OriginCP("https://github.com/convivy/library.git"))
+    monkeypatch.setattr(watch, "_run", lambda argv, timeout_s, cwd=None: (
+        captured.update(argv=argv, cwd=cwd), _CP(0))[1])
+    watch.fetch_origin_main()
+    # `agentctl git` refuses `-C` ("unrecognized arguments: -C"), so the
+    # checkout is named by the working directory, never in argv.
+    assert captured["argv"] == [
+        str(watch.AGENTCTL), "git", "-R", "convivy/library",
+        "fetch", "origin", "main", "--quiet"]
+    assert "-C" not in captured["argv"]
+    assert captured["cwd"] == watch.REPO_DIR
+
+
+def test_fetch_origin_main_raises_on_a_failed_agentctl_mint_without_a_second_attempt(
+        watch, monkeypatch):
+    calls = []
+    monkeypatch.setattr(watch, "_git", _origin_stub("https://github.com/convivy/library.git"))
+    monkeypatch.setattr(watch, "_run", lambda argv, timeout_s, cwd=None: (
+        calls.append(argv), _CP(
+            2, "", "agentctl: cannot mint a read-only GitHub token for convivy/library."))[1])
+    with pytest.raises(watch.DeployWatchError, match="cannot mint a read-only GitHub token"):
+        watch.fetch_origin_main()
+    assert len(calls) == 1, "a failed mint must never be followed by a plain git fetch"
+
+
+def test_run_reports_a_failed_agentctl_mint_as_an_ordinary_fetch_failure(watch, monkeypatch):
+    """run()'s own fetch-failure handling (the fixed, non-target-keyed
+    dedup_key) must cover a failed mint exactly as it already covers a
+    network-level fetch failure — no special case needed, since both reach
+    it as the same DeployWatchError."""
+    captured = {}
+
+    def fail_fetch():
+        raise watch.DeployWatchError(
+            "git fetch origin main failed: agentctl: cannot mint a read-only GitHub "
+            "token for convivy/library.")
+
+    monkeypatch.setattr(watch, "fetch_origin_main", fail_fetch)
+    monkeypatch.setattr(watch, "post_failure_signal", lambda body, dedup_key, refs: captured.update(
+        body=body, dedup_key=dedup_key))
+    assert watch.run() == 1
+    assert captured["dedup_key"] == "library-deploy-watch:fail:fetch"
+
+
+def test_run_wraps_a_missing_agentctl_as_a_deploy_watch_error_via_run(watch, monkeypatch):
+    """A missing or non-executable AGENTCTL raises OSError out of
+    subprocess.run — _run must turn that into a DeployWatchError, not an
+    uncaught traceback that would skip the deploy_failure post."""
+    monkeypatch.setattr(watch, "_git", lambda *a: _OriginCP("https://github.com/convivy/library.git"))
+    monkeypatch.setattr(watch.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(
+        FileNotFoundError(2, "No such file or directory")))
+    with pytest.raises(watch.DeployWatchError, match="failed to start"):
+        watch.fetch_origin_main()
+
+
 # --- read_deployed_commit: missing/unparseable both read as "nothing
 # deployed", never as "up to date" ------------------------------------------
 
@@ -417,3 +555,127 @@ def test_cli_refuses_an_unknown_argument(tmp_path, monkeypatch):
         [str(SCRIPT), "--bogus"], env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
         capture_output=True, text=True, timeout=10)
     assert result.returncode != 0
+
+
+# --- post_success_signal (CQ·271): one deploy_success record per confirmed
+# deploy, in the shape the App Kit set for every deploy owner (its CQ·27). -
+
+SHA = "d7a2a53bb9223e082e8985efa86f87f9da595842"
+
+
+def test_post_success_signal_builds_the_shared_deploy_success_shape(watch, monkeypatch):
+    monkeypatch.setattr(watch, "load_token", lambda: "tok")
+    captured = {}
+    monkeypatch.setattr(watch, "post_signal",
+                        lambda payload, token: captured.update(payload=payload) or "created")
+    watch.post_success_signal(SHA, "2026-11-15T00:31:29Z")
+    assert captured["payload"] == {
+        "source": "library-deploy-watch",
+        "kind": "deploy_success",
+        "actor": "library-deploy-watch",
+        "stream": "library-deploy-watch",
+        "product": "library",
+        "body": (f"kind=deploy_success product=library component=library "
+                 f"commit={SHA} version=- deployed_at=2026-11-15T00:31:29Z"),
+        "dedup_key": f"library-deploy-watch:success:{SHA}",
+    }
+
+
+def test_post_success_signal_swallows_a_missing_token_rather_than_raising(watch):
+    watch.post_success_signal(SHA, "2026-11-15T00:31:29Z")  # must not raise
+
+
+def _deployed(*values):
+    """`read_deployed_commit` answering each value in turn: what was deployed
+    before the install, then what the installer recorded after it."""
+    it = iter(values)
+    return lambda: next(it)
+
+
+def test_run_posts_one_success_record_after_a_confirmed_install(watch, monkeypatch):
+    posted = []
+    _stub(monkeypatch, watch,
+         fetch_origin_main=lambda: None,
+         origin_main_sha=lambda: SHA,
+         read_deployed_commit=_deployed("old", SHA),
+         load_failed_target=lambda: None,
+         run_library_install=lambda: _CP(0, "Deploy confirmed"),
+         clear_failed_target=lambda: None,
+         _utc_now=lambda: "2026-11-15T00:31:29Z",
+         post_success_signal=lambda target, at: posted.append((target, at)))
+    assert watch.run() == 0
+    assert posted == [(SHA, "2026-11-15T00:31:29Z")]
+
+
+def test_run_posts_no_success_record_when_the_install_fails(watch, monkeypatch):
+    posted = []
+    _stub(monkeypatch, watch,
+         fetch_origin_main=lambda: None,
+         origin_main_sha=lambda: SHA,
+         read_deployed_commit=lambda: "old",
+         load_failed_target=lambda: None,
+         run_library_install=lambda: _CP(3, "", "installed but not serving"),
+         post_failure_signal=lambda *a, **k: None,
+         post_success_signal=lambda *a: posted.append(a))
+    assert watch.run() == 1
+    assert posted == []
+
+
+def test_run_posts_no_success_record_on_an_up_to_date_tick(watch, monkeypatch):
+    posted = []
+    _stub(monkeypatch, watch,
+         fetch_origin_main=lambda: None,
+         origin_main_sha=lambda: SHA,
+         read_deployed_commit=lambda: SHA,
+         post_success_signal=lambda *a: posted.append(a))
+    assert watch.run() == 0
+    assert posted == []
+
+
+def test_a_failed_success_post_leaves_the_deploy_counted_as_done(watch, monkeypatch):
+    monkeypatch.setattr(watch, "load_token", lambda: "tok")
+    monkeypatch.setattr(watch, "post_signal", lambda payload, token: "error:503")
+    _stub(monkeypatch, watch,
+         fetch_origin_main=lambda: None,
+         origin_main_sha=lambda: SHA,
+         read_deployed_commit=lambda: "old",
+         load_failed_target=lambda: None,
+         run_library_install=lambda: _CP(0),
+         clear_failed_target=lambda: None)
+    assert watch.run() == 0
+    assert watch.load_failed_target() is None
+
+
+def test_run_records_the_commit_the_installer_confirmed_not_a_superseded_target(
+        watch, monkeypatch):
+    """A merge landing between this process's fetch and the installer's own
+    makes the installer deploy and confirm a newer commit than `target`; the
+    record names the commit the installer wrote to DEPLOYED_COMMIT."""
+    newer = "e" * 40
+    posted = []
+    _stub(monkeypatch, watch,
+         fetch_origin_main=lambda: None,
+         origin_main_sha=lambda: SHA,
+         read_deployed_commit=_deployed("old", newer),
+         load_failed_target=lambda: None,
+         run_library_install=lambda: _CP(0, "Deploy confirmed"),
+         clear_failed_target=lambda: None,
+         _utc_now=lambda: "2026-11-15T00:31:29Z",
+         post_success_signal=lambda target, at: posted.append(target))
+    assert watch.run() == 0
+    assert posted == [newer]
+
+
+def test_run_posts_nothing_when_deployed_commit_is_unreadable_after_install(
+        watch, monkeypatch):
+    posted = []
+    _stub(monkeypatch, watch,
+         fetch_origin_main=lambda: None,
+         origin_main_sha=lambda: SHA,
+         read_deployed_commit=_deployed("old", None),
+         load_failed_target=lambda: None,
+         run_library_install=lambda: _CP(0),
+         clear_failed_target=lambda: None,
+         post_success_signal=lambda *a: posted.append(a))
+    assert watch.run() == 0
+    assert posted == []

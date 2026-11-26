@@ -83,7 +83,8 @@ def client(tmp_path, monkeypatch, ledger_tables):
             blocking_root_id TEXT, blocking_holder TEXT, blocks_by TEXT, blocking_taken_for TEXT);
         CREATE TABLE call_slips (
             id TEXT PRIMARY KEY, item_id TEXT, product TEXT, claim_owner_label TEXT,
-            issued_at TEXT, expires_at TEXT, grant_json TEXT, crew TEXT);
+            issued_at TEXT, expires_at TEXT, grant_json TEXT, crew TEXT,
+            entity TEXT);
     """)
     conn.executemany(
         "INSERT INTO issue_items (id, product, title, type, state, needs, "
@@ -529,6 +530,46 @@ def test_an_agent_cannot_retype_a_proposed_epic_out_to_resolve_it(client):
                     resolution="wontfix").status_code == 409
 
 
+def test_an_approved_epic_is_resolved(client):
+    """The ordinary path the maturity gate exists to let through: an epic
+    seeded `approved` resolves exactly as a plain task does."""
+    r = _resolve(client, "epic_v")
+    assert r.status_code == 200
+    assert _row("epic_v")["state"] == "fixed"
+
+
+def test_an_epic_unapproved_after_the_first_read_is_refused(client, monkeypatch):
+    """An epic can lose its approval between `/resolve`'s first read and its
+    write lock: `/items/{id}/repropose` un-approves it without changing its
+    `state`, so the final `WHERE state = ?` compare cannot see it. `/resolve`
+    re-checks the item under its own write lock — the same shape as
+    convivy/library#360's round-4 fix to `/merge-reconcile`
+    (c3bc265, "fix: merge-reconcile re-checks the item under its write lock").
+
+    The interleaving write lands through `_hold_for_write`, the seam every
+    resolve crosses after its first read and early checks, before the write
+    lock — the same seam `test_a_resolution_that_loses_a_concurrent_race_is_
+    rolled_back` uses above.
+    """
+    real = libapp._hold_for_write
+
+    def unapprove_meanwhile(*args, **kwargs):
+        other = sqlite3.connect(store.DB_PATH)
+        other.execute("UPDATE issue_items SET maturity = 'proposed' "
+                     "WHERE id = 'epic_v'")
+        other.commit()
+        other.close()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(libapp, "_hold_for_write", unapprove_meanwhile)
+    r = _resolve(client, "epic_v")
+    assert r.status_code == 409
+    assert "not approved" in r.json()["error"]
+    row = _row("epic_v")
+    assert row["state"] == "open"
+    assert row["maturity"] == "proposed"
+
+
 def test_resolving_twice_is_refused(client):
     r = _resolve(client, "done")
     assert r.status_code == 409 and "already fixed" in r.json()["error"]
@@ -676,14 +717,19 @@ def test_writes_are_refused_while_the_shadow_is_running(client, monkeypatch):
 def test_a_resolution_that_loses_a_concurrent_race_is_rolled_back(client,
                                                                   monkeypatch):
     """Two concurrent resolutions of one `open` item both pass the Python-only
-    terminal check and only one may land.
+    terminal check before either takes the write lock, and only one may land.
 
     **This is the reproduction the fix exists for**: with the UPDATE
     unconditioned on state, both requests returned 200 and `issue_events` ended
     with two rows each claiming a transition out of `open`, the item left in
-    whichever state committed last. The compare-and-swap refuses the loser with
-    a 409 naming the state it collided with, and the loser's event is never
-    written.
+    whichever state committed last.
+
+    The loser now loses to the re-read under the write lock (CQ·260) rather
+    than to the compare-and-swap below it: by the time it takes the lock, the
+    winner has already committed a terminal state, and the re-check's own
+    terminal refusal — "already {state}" — fires before the UPDATE is ever
+    reached. The CAS stays as the backstop for whatever this re-check does not
+    itself re-read, and the loser's event is never written either way.
 
     Two real threads against the on-disk database, synchronised on
     `_hold_for_write` — the seam every resolve crosses AFTER reading the item
@@ -720,8 +766,7 @@ def test_a_resolution_that_loses_a_concurrent_race_is_rolled_back(client,
     assert sorted(codes.values()) == [200, 409], codes
     winner = next(res for res, code in codes.items() if code == 200)
     loser_body = next(r.json() for res, r in results.items() if res != winner)
-    assert loser_body["error"] == (
-        f"the item is no longer open; it is now {winner}")
+    assert loser_body["error"] == f"already {winner}"
 
     conn = _db()
     state = conn.execute("SELECT state FROM issue_items WHERE id='lone'"

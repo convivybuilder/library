@@ -10,13 +10,16 @@ real database would fail.
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
 
+import library_cards
 import store
 
 REPO = Path(__file__).resolve().parent.parent
@@ -69,7 +72,7 @@ def spend(ledger_id, micro, **over):
 # --- the total accumulates, once ---------------------------------------------
 
 def test_an_entry_moves_the_days_total(ledger):
-    idempotent, entry, _crossed = spend(ledger["id"], 1_500_000)
+    idempotent, entry, _crossed, _ = spend(ledger["id"], 1_500_000)
     assert idempotent is False
     assert entry["usd_micro"] == 1_500_000
     conn = store.connect()
@@ -87,9 +90,9 @@ def test_a_repeated_dedup_key_does_not_move_the_total_twice(ledger):
     report must be answered with the FIRST row and leave the total where it
     was — not merely refuse, which would make streaming spend unsafe to retry.
     """
-    first_idempotent, first, _first_crossed = spend(
+    first_idempotent, first, _first_crossed, _ = spend(
         ledger["id"], 1_000_000, dedup_key="run-1:msg-1:req-1")
-    second_idempotent, second, second_crossed = spend(
+    second_idempotent, second, second_crossed, _ = spend(
         ledger["id"], 1_000_000, dedup_key="run-1:msg-1:req-1")
     assert first_idempotent is False
     assert second_idempotent is True
@@ -118,7 +121,7 @@ def test_a_dedup_key_matching_a_different_ledgers_entry_refuses_without_its_fiel
     and `pytest.raises` below catches that.
     """
     other = make_ledger(scope_id="fennick")
-    _, other_entry, _ = spend(other["id"], 9_000_000, dedup_key="shared-key")
+    _, other_entry, _, _ = spend(other["id"], 9_000_000, dedup_key="shared-key")
     with pytest.raises(store.DedupKeyTaken) as caught:
         spend(ledger["id"], 2_000_000, dedup_key="shared-key")
     assert caught.value.dedup_key == "shared-key"
@@ -234,7 +237,7 @@ def test_the_total_always_equals_the_unvoided_entries_behind_it(ledger):
     """
     for i in range(6):
         spend(ledger["id"], 1_000_000, dedup_key=f"run-1:msg-{i % 2}:req-1")
-    _, third, _ = spend(ledger["id"], 3_000_000)
+    _, third, _, _ = spend(ledger["id"], 3_000_000)
     store.void_spend_entry(third["id"], "operator", "typo'd the amount")
 
     conn = store.connect()
@@ -282,7 +285,7 @@ def test_an_unknown_lane_is_refused_and_writes_nothing(ledger):
 
 
 def test_a_spend_with_no_lane_is_stored_as_null_and_still_enforceable(ledger):
-    idempotent, entry, _ = spend(ledger["id"], 4_000_000)
+    idempotent, entry, _, _ = spend(ledger["id"], 4_000_000)
     assert idempotent is False
     assert entry["lane"] is None
     conn = store.connect()
@@ -297,7 +300,7 @@ def test_a_gateway_entry_moves_the_enforceable_total_a_subscription_entry_does_n
     `gateway` and no-`lane` both move the enforceable total; `subscription`
     never does, however large."""
     spend(ledger["id"], 1_000_000, lane="gateway")
-    idempotent, sub_entry, crossed = spend(ledger["id"], 9_000_000, lane="subscription")
+    idempotent, sub_entry, crossed, _ = spend(ledger["id"], 9_000_000, lane="subscription")
     assert idempotent is False
     assert sub_entry["lane"] == "subscription"
     assert crossed is None
@@ -333,7 +336,7 @@ def test_voiding_a_subscription_entry_does_not_touch_the_enforceable_total(ledge
     joined `ledger_days`, so voiding it must not subtract from a total it
     never added to."""
     spend(ledger["id"], 1_000_000, lane="gateway")
-    _, sub_entry, _ = spend(ledger["id"], 9_000_000, lane="subscription")
+    _, sub_entry, _, _ = spend(ledger["id"], 9_000_000, lane="subscription")
     conn = store.connect()
     try:
         before = store.ledger_total(conn, ledger["id"], DAY)
@@ -359,7 +362,7 @@ def test_an_openai_subscription_entry_moves_neither_the_enforceable_total(ledger
     `ledger_days` exactly as `subscription` is — the same split, a second
     member of `NON_ENFORCEABLE_LEDGER_LANES`."""
     spend(ledger["id"], 1_000_000, lane="gateway")
-    idempotent, entry, crossed = spend(
+    idempotent, entry, crossed, _ = spend(
         ledger["id"], 9_000_000, lane="openai-subscription")
     assert idempotent is False
     assert entry["lane"] == "openai-subscription"
@@ -396,7 +399,7 @@ def test_voiding_an_openai_subscription_entry_does_not_touch_the_enforceable_tot
     lane: it never joined `ledger_days`, so voiding it must not subtract
     from a total it never added to."""
     spend(ledger["id"], 1_000_000, lane="gateway")
-    _, entry, _ = spend(ledger["id"], 9_000_000, lane="openai-subscription")
+    _, entry, _, _ = spend(ledger["id"], 9_000_000, lane="openai-subscription")
     conn = store.connect()
     try:
         before = store.ledger_total(conn, ledger["id"], DAY)
@@ -423,7 +426,7 @@ def test_spend_past_the_soft_cap_is_recorded_and_the_total_keeps_climbing(ledger
     overrun rather than rejecting the report. Nothing counts down and nothing
     clamps: the total is exactly what was spent.
     """
-    idempotent, _, _ = spend(ledger["id"], 200_000_000)
+    idempotent, _, _, _ = spend(ledger["id"], 200_000_000)
     assert idempotent is False
     conn = store.connect()
     try:
@@ -544,18 +547,18 @@ def test_a_cap_of_zero_is_a_deliberate_freeze(db):
 
 def test_crossing_a_threshold_is_reported_exactly_once(db):
     ledger_row = make_ledger(warn_usd_micro=10_000_000)
-    _, _, first_cross = spend(ledger_row["id"], 6_000_000)
+    _, _, first_cross, _ = spend(ledger_row["id"], 6_000_000)
     assert first_cross is None
-    _, _, second_cross = spend(ledger_row["id"], 6_000_000)
+    _, _, second_cross, _ = spend(ledger_row["id"], 6_000_000)
     assert second_cross == "warn"
-    _, _, third_cross = spend(ledger_row["id"], 1_000_000)
+    _, _, third_cross, _ = spend(ledger_row["id"], 1_000_000)
     assert third_cross is None
 
 
 def test_crossing_multiple_thresholds_at_once_reports_the_highest(db):
     ledger_row = make_ledger(warn_usd_micro=10_000_000,
                              soft_cap_usd_micro=20_000_000)
-    _, _, crossed = spend(ledger_row["id"], 25_000_000)
+    _, _, crossed, _ = spend(ledger_row["id"], 25_000_000)
     assert crossed == "soft_cap"
 
 
@@ -706,16 +709,143 @@ def test_per_run_cap_changes_no_crossing(db):
     with a per-run cap set alongside the warn threshold — `_crossed_threshold`
     reads only warn, soft and hard."""
     ledger_row = make_ledger(warn_usd_micro=10_000_000, per_run_cap_usd_micro=1)
-    _, _, first_cross = spend(ledger_row["id"], 6_000_000)
+    _, _, first_cross, _ = spend(ledger_row["id"], 6_000_000)
     assert first_cross is None
-    _, _, second_cross = spend(ledger_row["id"], 6_000_000)
+    _, _, second_cross, _ = spend(ledger_row["id"], 6_000_000)
     assert second_cross == "warn"
+
+
+# --- the subscription cap reads the non-enforceable total alone ----------------
+#
+# platform/decisions/0109.
+
+def test_subscription_cap_is_set_and_cleared(db):
+    row = make_ledger(subscription_cap_usd_micro=5_000_000)
+    assert row["subscription_cap_usd_micro"] == 5_000_000
+    cleared = make_ledger(subscription_cap_usd_micro=None)
+    assert cleared["subscription_cap_usd_micro"] is None
+
+
+def test_subscription_cap_takes_no_part_in_the_non_decreasing_ordering(db):
+    """Like `per_run_cap_usd_micro`, a value far below warn or far above hard
+    is equally legal — it is validated on its own and compared against
+    nothing in `warn_usd_micro, soft_cap_usd_micro, hard_cap_usd_micro`."""
+    low = make_ledger(warn_usd_micro=100, soft_cap_usd_micro=200,
+                      hard_cap_usd_micro=300, subscription_cap_usd_micro=1)
+    assert low["subscription_cap_usd_micro"] == 1
+    high = make_ledger(scope_id="other", hard_cap_usd_micro=10,
+                       subscription_cap_usd_micro=1_000_000)
+    assert high["subscription_cap_usd_micro"] == 1_000_000
+
+
+def test_a_negative_subscription_cap_is_refused(db):
+    with pytest.raises(ValueError, match="non-negative"):
+        make_ledger(subscription_cap_usd_micro=-1)
+
+
+def test_a_gateway_entry_never_moves_the_subscription_total_a_subscription_entry_never_moves_the_enforceable_one(
+        ledger):
+    """The lanes are never summed, read from both directions at once: a
+    `gateway` entry's dollars show up in `ledger_total` alone, and a
+    `subscription` entry's dollars show up in `ledger_subscription_total`
+    alone — neither ever reaches the other's total."""
+    spend(ledger["id"], 3_000_000, lane="gateway")
+    spend(ledger["id"], 7_000_000, lane="subscription")
+    conn = store.connect()
+    try:
+        assert store.ledger_total(conn, ledger["id"], DAY) == 3_000_000
+        assert store.ledger_subscription_total(conn, ledger["id"], DAY) == 7_000_000
+    finally:
+        conn.close()
+
+
+def test_ledger_subscription_total_combines_both_non_enforceable_lanes(ledger):
+    """`subscription_cap_usd_micro` reads one combined figure across
+    `NON_ENFORCEABLE_LEDGER_LANES` — unlike `ledger_lane_total`'s exact,
+    per-lane match, which `GET /ledgers`' own `lanes` breakdown still uses."""
+    spend(ledger["id"], 4_000_000, lane="subscription")
+    spend(ledger["id"], 9_000_000, lane="openai-subscription")
+    conn = store.connect()
+    try:
+        assert store.ledger_subscription_total(conn, ledger["id"], DAY) == 13_000_000
+        assert store.ledger_lane_total(conn, ledger["id"], DAY, "subscription") == 4_000_000
+        assert store.ledger_lane_total(
+            conn, ledger["id"], DAY, "openai-subscription") == 9_000_000
+        assert store.ledger_total(conn, ledger["id"], DAY) == 0
+    finally:
+        conn.close()
+
+
+def test_a_subscription_entry_crosses_the_subscription_cap_and_revokes_no_card(db):
+    """The crossing this decision exists for: a subscription-lane spend past
+    `subscription_cap_usd_micro` is reported as `crossed == "subscription_cap"`
+    the same shape a `hard_cap` crossing reports, but `cards_revoked` stays
+    `None` — the decision does not name `library_cards.revoke_for_hard_cap`,
+    and this crossing never calls it."""
+    ledger_row = make_ledger(subscription_cap_usd_micro=5_000_000)
+    _, _, first_crossed, first_revoked = spend(
+        ledger_row["id"], 3_000_000, lane="subscription")
+    assert first_crossed is None
+    assert first_revoked is None
+    _, _, second_crossed, second_revoked = spend(
+        ledger_row["id"], 3_000_000, lane="subscription", dedup_key="sub-2")
+    assert second_crossed == "subscription_cap"
+    assert second_revoked is None
+
+
+def test_a_gateway_entry_never_crosses_the_subscription_cap(db):
+    """However far past `subscription_cap_usd_micro` an enforceable-lane
+    report would read if it were counted there, it is not: the subscription
+    cap reads only `ledger_subscription_total`, which a `gateway` entry never
+    moves."""
+    ledger_row = make_ledger(subscription_cap_usd_micro=1_000_000)
+    _, _, crossed, revoked = spend(ledger_row["id"], 50_000_000, lane="gateway")
+    assert crossed is None
+    assert revoked is None
+
+
+def test_subscription_cap_crossing_is_reported_exactly_once(db):
+    """Same shape as `test_crossing_the_warning_threshold_writes_exactly_one_signal_for_the_day`
+    for the fourth independent crossing: landing past an already-crossed
+    subscription cap reports nothing new."""
+    ledger_row = make_ledger(subscription_cap_usd_micro=5_000_000)
+    first = spend(ledger_row["id"], 5_000_000, lane="subscription")
+    assert first[2] == "subscription_cap"
+    second = spend(ledger_row["id"], 1_000_000, lane="subscription",
+                   dedup_key="sub-again")
+    assert second[2] is None
+
+
+def test_subscription_capped_reads_only_the_subscription_total(db):
+    ledger_row = make_ledger(subscription_cap_usd_micro=5_000_000)
+    assert store.subscription_capped(ledger_row, 4_999_999) is False
+    assert store.subscription_capped(ledger_row, 5_000_000) is True
+    uncapped = make_ledger(scope_id="uncapped-sub")
+    assert store.subscription_capped(uncapped, 999_000_000) is False
+
+
+def test_ledger_state_with_subscription_overrides_ok_but_not_hard_capped(db):
+    """`ledger_state_with_subscription`'s own priority: the enforceable
+    axis's refusing states (`soft_capped`, `hard_capped`) win outright; an
+    otherwise `uncapped`, `ok` or `warning` ledger reads `subscription_capped`
+    once the subscription cap is reached."""
+    ok_ledger = make_ledger(soft_cap_usd_micro=50_000_000,
+                            subscription_cap_usd_micro=5_000_000)
+    assert store.ledger_state_with_subscription(
+        ok_ledger, 10_000_000, 5_000_000) == store.LEDGER_STATE_SUBSCRIPTION_CAPPED
+    assert store.ledger_state_with_subscription(
+        ok_ledger, 10_000_000, 1_000_000) == store.LEDGER_STATE_OK
+
+    hard_ledger = make_ledger(scope_id="also-hard", hard_cap_usd_micro=10_000_000,
+                              subscription_cap_usd_micro=1)
+    assert store.ledger_state_with_subscription(
+        hard_ledger, 10_000_000, 5_000_000) == store.LEDGER_STATE_HARD_CAPPED
 
 
 # --- void ----------------------------------------------------------------------
 
 def test_a_void_corrects_the_total(ledger):
-    _, entry, _ = spend(ledger["id"], 5_000_000)
+    _, entry, _, _ = spend(ledger["id"], 5_000_000)
     already_voided, voided = store.void_spend_entry(entry["id"], "operator", "typo")
     assert already_voided is False
     assert voided["voided_at"] is not None
@@ -729,7 +859,7 @@ def test_a_void_corrects_the_total(ledger):
 
 
 def test_a_repeated_void_does_not_double_subtract(ledger):
-    _, entry, _ = spend(ledger["id"], 5_000_000)
+    _, entry, _, _ = spend(ledger["id"], 5_000_000)
     spend(ledger["id"], 2_000_000)
     store.void_spend_entry(entry["id"], "operator", "typo")
     already_voided, voided = store.void_spend_entry(entry["id"], "operator", "typo again?")
@@ -749,7 +879,7 @@ def test_voiding_an_unknown_entry_is_a_lookup_error(db):
 
 
 def test_a_void_reason_is_optional(ledger):
-    _, entry, _ = spend(ledger["id"], 1_000_000)
+    _, entry, _, _ = spend(ledger["id"], 1_000_000)
     _, voided = store.void_spend_entry(entry["id"], "operator", None)
     assert voided["void_reason"] is None
 
@@ -873,7 +1003,7 @@ def test_the_zero_cap_freeze_still_records_and_still_refuses_checkout(db):
     real spend under the ceiling still records, and the freeze itself comes
     from `ledger_state`, not from this bound."""
     frozen = make_ledger(soft_cap_usd_micro=0)
-    idempotent, _entry, crossed = spend(frozen["id"], 25_000_000)
+    idempotent, _entry, crossed, _ = spend(frozen["id"], 25_000_000)
     assert idempotent is False
     # NO CROSSING FIRES: the total was already at the zero threshold before
     # this entry (0 >= 0), so there is no below-then-at-or-above transition to
@@ -931,12 +1061,12 @@ def test_a_replay_still_answers_with_the_recorded_row_after_the_cap_drops(db):
     entry sits in the store unchanged.
     """
     ledger_row = make_ledger(soft_cap_usd_micro=1_000_000_000)
-    first_idempotent, first, _ = spend(
+    first_idempotent, first, _, _ = spend(
         ledger_row["id"], 5_000_000_000, dedup_key="run-1:msg-1:req-1")
     assert first_idempotent is False
 
     make_ledger(soft_cap_usd_micro=100_000_000)   # ceiling falls from $10,000 to $1,000
-    replay_idempotent, replay, _ = spend(
+    replay_idempotent, replay, _, _ = spend(
         ledger_row["id"], 5_000_000_000, dedup_key="run-1:msg-1:req-1")
     assert replay_idempotent is True
     assert replay["id"] == first["id"]
@@ -945,3 +1075,137 @@ def test_a_replay_still_answers_with_the_recorded_row_after_the_cap_drops(db):
     # is the exception, not a hole in the bound.
     with pytest.raises(store.DisproportionateSpend):
         spend(ledger_row["id"], 5_000_000_000, dedup_key="run-1:msg-2:req-1")
+
+
+# --- a hard-cap crossing revokes the project's active library cards
+# (library/specs/library-card-credential-and-revocation-plan §5) -----------
+
+_CARD_SEQ = 0
+
+
+def _insert_card(db, *, product, state=library_cards.STATE_ACTIVE):
+    """A fresh card row on `product`, bound to no machine — these tests
+    exercise `record_spend`'s own wiring, never a card's bearer path, so
+    the fields that matter are `product` and `state` alone."""
+    global _CARD_SEQ
+    _CARD_SEQ += 1
+    card_id = f"card_test{_CARD_SEQ}"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "INSERT INTO library_cards (id, actor, product, item_id, slip_id, "
+        "protocol_version, state, issued_at) VALUES (?,?,?,?,?,?,?,?)",
+        (card_id, "an-actor", product, "task_a", f"slip_test{_CARD_SEQ}",
+         1, state, "2026-11-01 00:00:00"))
+    conn.commit()
+    conn.close()
+    return card_id
+
+
+def _card_row(db, card_id):
+    conn = sqlite3.connect(db)
+    conn.row_factory = sqlite3.Row
+    row = conn.execute("SELECT * FROM library_cards WHERE id = ?",
+                       (card_id,)).fetchone()
+    conn.close()
+    return row
+
+
+def test_a_crossing_revokes_both_cards_from_two_concurrent_posts_and_each_names_the_same_entry(
+        db):
+    """Test 21: two threads post spend across the hard cap against a real
+    on-disk database. Exactly one of the two posts newly crosses — the
+    other sees a total already at or above the cap — so exactly one
+    revokes, and it revokes every active card in one call. Both entries
+    are recorded, the total is their sum, and each card's
+    `revocation_detail` names the one entry that crossed."""
+    ledger_row = make_ledger(hard_cap_usd_micro=10_000_000)
+    card_a = _insert_card(db, product="library")
+    card_b = _insert_card(db, product="library")
+    results = []
+
+    def go(key):
+        results.append(spend(ledger_row["id"], 6_000_000, dedup_key=key))
+
+    threads = [threading.Thread(target=go, args=(f"race-{i}",)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    crossings = [r[2] for r in results]
+    assert crossings.count("hard_cap") == 1
+    assert crossings.count(None) == 1
+    winner = next(r for r in results if r[2] == "hard_cap")
+    assert winner[3] == 2, "the one crossing must revoke both cards"
+    winning_entry_id = winner[1]["id"]
+
+    conn = store.connect()
+    try:
+        assert store.ledger_total(conn, ledger_row["id"], DAY) == 12_000_000
+        assert conn.execute(
+            "SELECT COUNT(*) c FROM ledger_entries").fetchone()["c"] == 2
+    finally:
+        conn.close()
+
+    for card_id in (card_a, card_b):
+        row = _card_row(db, card_id)
+        assert row["state"] == library_cards.STATE_REVOKED
+        assert row["revoked_cause"] == library_cards.CAUSE_HARD_CAP
+        assert row["revoked_by"] == "library"
+        assert json.loads(row["revocation_detail"])["entry_id"] == winning_entry_id
+
+
+def test_a_non_enforceable_lane_entry_and_an_idempotent_replay_revoke_nothing(db):
+    """Test 23. A subscription-lane entry never moves the enforceable
+    total, so it never crosses the hard cap it would reach if it were
+    enforceable, and an idempotent replay of an already-crossed report
+    takes the dedup short-circuit before the crossing is ever
+    recomputed — neither calls `library_cards.revoke_for_hard_cap`."""
+    ledger_row = make_ledger(hard_cap_usd_micro=5_000_000)
+    card_id = _insert_card(db, product="library")
+
+    _, _, crossed, cards_revoked = spend(
+        ledger_row["id"], 10_000_000, lane="subscription", dedup_key="sub-1")
+    assert crossed is None
+    assert cards_revoked is None
+    assert _card_row(db, card_id)["state"] == library_cards.STATE_ACTIVE
+
+    _, first_entry, first_crossed, first_revoked = spend(
+        ledger_row["id"], 5_000_000, dedup_key="cross-1")
+    assert first_crossed == "hard_cap"
+    assert first_revoked == 1
+    assert _card_row(db, card_id)["state"] == library_cards.STATE_REVOKED
+
+    _, replay_entry, replay_crossed, replay_revoked = spend(
+        ledger_row["id"], 5_000_000, dedup_key="cross-1")
+    assert replay_entry["id"] == first_entry["id"]
+    assert replay_crossed is None
+    assert replay_revoked is None
+
+
+def test_a_cards_already_revoked_cause_stands_against_a_later_hard_cap_crossing(db):
+    """The first cause stands whether a caller or the hard cap got there
+    first (library/specs/library-card-credential-and-revocation-plan §4):
+    `revoke_for_hard_cap`'s own `revoke` call matches zero rows for a card
+    already revoked, so its cause, its `revoked_by` and its count of
+    newly-revoked cards all reflect that nothing changed for this row."""
+    ledger_row = make_ledger(hard_cap_usd_micro=5_000_000)
+    card_id = _insert_card(db, product="library")
+    conn = store.connect_rw()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        library_cards.revoke(
+            conn, card_id, cause=library_cards.CAUSE_REQUESTED,
+            by="an-operator", detail={"reason": "the run ended"})
+        conn.commit()
+    finally:
+        conn.close()
+
+    _, _, crossed, cards_revoked = spend(ledger_row["id"], 5_000_000)
+    assert crossed == "hard_cap"
+    assert cards_revoked == 0
+
+    row = _card_row(db, card_id)
+    assert row["state"] == library_cards.STATE_REVOKED
+    assert row["revoked_cause"] == library_cards.CAUSE_REQUESTED
+    assert row["revoked_by"] == "an-operator"

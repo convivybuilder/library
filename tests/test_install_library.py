@@ -167,6 +167,13 @@ STUB_SERVE_SH = """#!/bin/sh
 # PLIST handling is test_serve_guard.py's, not this stub's; what this file
 # tests is which plist install-library PASSES, which is observable without
 # a real serve.sh at all.
+#
+# `--walk PATH` stands in for real serve.sh's own ownership walk (CQ-287,
+# security review PR #396 round 1): install-library's migration step
+# re-extracts this stub to its own scratch copy before running it, so a
+# FAIL_CHECK-style marker file beside the original is unreachable from
+# there — STUB_SERVE_WALK_FAIL is an env var for exactly that reason, and
+# it is honoured only by this stub; real serve.sh has no such variable.
 if [ "$1" = "--check" ]; then
     if [ -n "${STUB_SERVE_CHECK_ENV_LOG:-}" ]; then
         echo "LIBRARY_CHECK_PLIST=${LIBRARY_CHECK_PLIST:-}" >> "$STUB_SERVE_CHECK_ENV_LOG"
@@ -176,6 +183,13 @@ if [ "$1" = "--check" ]; then
         exit 78
     fi
     echo "stub serve.sh: --check passed"
+    exit 0
+fi
+if [ "$1" = "--walk" ]; then
+    if [ "${STUB_SERVE_WALK_FAIL:-0}" = "1" ]; then
+        echo "stub serve.sh: simulated ownership-walk failure for $2" >&2
+        exit 78
+    fi
     exit 0
 fi
 exit 0
@@ -212,24 +226,47 @@ STUB_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 BASE_GITIGNORE = ".venv/\n"
 
 # A stub `.venv/bin/python`, standing in for the checkout's own pinned
-# interpreter that `bin/install-library` now runs `-m alembic upgrade head`
-# with. Not a real alembic: this repo's fixture migration scripts are
-# minimal fixtures of their own (`_write_alembic_versions`), so this reads
-# the same revision/down_revision shape directly off disk (regex, not an
-# import) and writes the tree's single head straight into `alembic_version`
-# — enough to exercise the INSTALLER's own backup-then-migrate-then-reread
-# sequence without needing a real alembic environment in every test here.
-# A marker file at the repo root, `ALEMBIC_FAIL_MIGRATION` — committed, like
-# `FAIL_CHECK` above, so its presence doesn't dirty the tree the new
-# clean-tree check now looks at — makes this fail without touching the
-# database, for the "a failing migration stops before the install" case.
-# `sys.argv[1:]` is exactly `["-m", "alembic", "upgrade", "head"]`: the
-# shebang line below makes the kernel re-exec this file itself as the
-# script argument to a real `python3`, which never applies its OWN `-m`
-# handling to flags that arrived as plain argv entries rather than its own
-# command line.
-STUB_ALEMBIC_PYTHON = r"""#!/usr/bin/env python3
+# interpreter — and, since CQ-287, deliberately BROKEN rather than a working
+# fake alembic: it logs its own invocation (to STUB_VENV_PYTHON_CALLED, when
+# set) and then fails, the same shape as the real bug (alembic/env.py
+# imports store, which imports depository, which imports cryptography — a
+# module an unmanaged checkout .venv has no reason to carry). Every fixture
+# repo gets this, unconditionally, so a migration succeeding in ANY test
+# here already proves the installer never reached for $REPO/.venv at all;
+# `test_a_migration_never_touches_the_checkouts_own_unmanaged_venv` below
+# additionally asserts the log is empty.
+STUB_BROKEN_VENV_PYTHON = r"""#!/usr/bin/env python3
 import os
+import sys
+
+log = os.environ.get("STUB_VENV_PYTHON_CALLED")
+if log:
+    with open(log, "a") as f:
+        f.write(" ".join(sys.argv[1:]) + "\n")
+sys.stderr.write("Traceback (most recent call last):\n")
+sys.stderr.write("ModuleNotFoundError: No module named 'cryptography'\n")
+sys.exit(1)
+"""
+
+# The fixture's OWN fake alembic, now a local package at $REPO/alembic/
+# rather than the interpreter itself (CQ-287): `python -m <pkg>` puts the
+# current directory at the front of sys.path, same as a plain script, so
+# this is found and run ahead of (and here, instead of) any real "alembic"
+# distribution — which the scratch venv the installer now builds from the
+# fixture's own empty requirements.lock never installs anyway. Reads the
+# same revision/down_revision shape `_write_alembic_versions` wrote to
+# alembic/versions/*.py directly off disk (regex, not an import) and writes
+# the tree's single head straight into `alembic_version` — enough to
+# exercise the installer's own backup-then-migrate-then-reread sequence
+# without a real alembic environment. The `ALEMBIC_FAIL_MIGRATION` marker
+# file at the repo root — committed, like `FAIL_CHECK` above, so its
+# presence doesn't dirty the tree the clean-tree check looks at — makes
+# this fail without touching the database, for the "a failing migration
+# stops before the install" case. `sys.argv[1:]` is exactly
+# `["upgrade", "head"]`: the `-m alembic` part is consumed by python itself
+# before this module ever runs, unlike the old interpreter-level stub this
+# replaced.
+ALEMBIC_PACKAGE_MAIN_PY = r"""import os
 import re
 import sqlite3
 import sys
@@ -255,26 +292,22 @@ def head_revision(versions_dir):
     return heads[0] if len(heads) == 1 else None
 
 
-def main():
-    if sys.argv[1:] != ["-m", "alembic", "upgrade", "head"]:
-        sys.stderr.write("stub alembic: only 'upgrade head' is supported\n")
-        sys.exit(2)
-    if os.path.exists("ALEMBIC_FAIL_MIGRATION"):
-        sys.stderr.write("stub alembic: simulated migration failure\n")
-        sys.exit(1)
-    head = head_revision(os.path.join("alembic", "versions"))
-    if head is None:
-        sys.stderr.write("stub alembic: no single head revision found\n")
-        sys.exit(1)
-    conn = sqlite3.connect(os.environ["LIBRARY_DB"])
-    try:
-        conn.execute("UPDATE alembic_version SET version_num = ?", (head,))
-        conn.commit()
-    finally:
-        conn.close()
-
-
-main()
+if sys.argv[1:] != ["upgrade", "head"]:
+    sys.stderr.write("stub alembic: only 'upgrade head' is supported\n")
+    sys.exit(2)
+if os.path.exists("ALEMBIC_FAIL_MIGRATION"):
+    sys.stderr.write("stub alembic: simulated migration failure\n")
+    sys.exit(1)
+head = head_revision(os.path.join("alembic", "versions"))
+if head is None:
+    sys.stderr.write("stub alembic: no single head revision found\n")
+    sys.exit(1)
+conn = sqlite3.connect(os.environ["LIBRARY_DB"])
+try:
+    conn.execute("UPDATE alembic_version SET version_num = ?", (head,))
+    conn.commit()
+finally:
+    conn.close()
 """
 
 
@@ -282,7 +315,7 @@ def _write_stub_venv(repo: Path) -> None:
     venv_bin = repo / ".venv" / "bin"
     venv_bin.mkdir(parents=True, exist_ok=True)
     python_stub = venv_bin / "python"
-    python_stub.write_text(STUB_ALEMBIC_PYTHON)
+    python_stub.write_text(STUB_BROKEN_VENV_PYTHON)
     python_stub.chmod(0o755)
 
 
@@ -351,9 +384,15 @@ def _write_alembic_versions(repo: Path, versions: dict) -> None:
     down_revision}` entry into `repo/alembic/versions/` — enough for
     install-library's own head-finding (`revision =` / `down_revision =`),
     nothing alembic itself would ever need to actually run (no `upgrade`/
-    `downgrade` body is exercised by anything in this file)."""
+    `downgrade` body is exercised by anything in this file). Also writes
+    `repo/alembic/__init__.py` and `__main__.py` (ALEMBIC_PACKAGE_MAIN_PY)
+    so `python -m alembic upgrade head`, run for real against the
+    installer's own scratch venv with cwd=$REPO, finds this fixture's fake
+    alembic as a local package rather than needing a real one installed."""
     versions_dir = repo / "alembic" / "versions"
     versions_dir.mkdir(parents=True, exist_ok=True)
+    (versions_dir.parent / "__init__.py").write_text("")
+    (versions_dir.parent / "__main__.py").write_text(ALEMBIC_PACKAGE_MAIN_PY)
     for revision, down_revision in versions.items():
         (versions_dir / f"{revision}_fixture.py").write_text(
             f'"""fixture migration"""\n'
@@ -639,6 +678,18 @@ def launchctl_log(home: Path) -> list[str]:
     return [line for line in log.read_text().splitlines() if line]
 
 
+def venv_python_called(home: Path) -> list[str]:
+    """Every invocation of the fixture's deliberately-broken
+    $REPO/.venv/bin/python (CQ-287), oldest first, each as the argv it was
+    called with — empty on a run that never reaches for the checkout's own
+    unmanaged venv, which is what a successful migration is now supposed to
+    prove."""
+    log = home.parent / "venv-python-called.log"
+    if not log.exists():
+        return []
+    return [line for line in log.read_text().splitlines() if line]
+
+
 def switch_calls(home: Path) -> list[list[str]]:
     """Every stub switch-command invocation this run made, oldest first,
     each as its own list of argv elements — split on the `---` separator
@@ -807,6 +858,11 @@ def run_installer(*args, home, timeout=120, launchctl_env=None, sync_origin=True
     # see test_the_single_account_path_never_invokes_the_switch_command.
     env["INSTALL_LIBRARY_SWITCH_USER_CMD"] = str(stub_dir / "switch-user-cmd")
     env["STUB_SWITCH_LOG"] = str(home.parent / "switch-calls.log")
+    # Always set, same shape as the logs above: a migration that invokes the
+    # fixture's deliberately-broken $REPO/.venv/bin/python (CQ-287) logs the
+    # call here before failing, so a case that migrates successfully can
+    # assert this stayed empty rather than only that the install succeeded.
+    env["STUB_VENV_PYTHON_CALLED"] = str(home.parent / "venv-python-called.log")
     if set_launchd_domain:
         env["INSTALL_LIBRARY_LAUNCHD_DOMAIN"] = TEST_LAUNCHD_DOMAIN
     if launchctl_env:
@@ -1753,9 +1809,10 @@ def test_a_failing_migration_stops_before_the_install_and_names_the_backup(seed_
     db_path = default_db_path(repo)
 
     # Committed, like the serve.sh stub's own FAIL_CHECK marker above — the
-    # stub alembic interpreter reads this relative to $REPO (its own cwd
-    # when invoked), and a committed file keeps the tree clean for the new
-    # assess-the-checkout step this install also has to pass first.
+    # fixture's fake alembic package (ALEMBIC_PACKAGE_MAIN_PY) reads this
+    # relative to $REPO (its own cwd when invoked), and a committed file
+    # keeps the tree clean for the new assess-the-checkout step this
+    # install also has to pass first.
     (repo / "ALEMBIC_FAIL_MIGRATION").write_text("simulate a broken migration\n")
     (repo / "app.py").write_text("VERSION = 'v2'\n_DRAIN_DEADLINE_SECONDS = 50.0\n")
     _git(repo, "add", "-A")
@@ -1780,6 +1837,231 @@ def test_a_failing_migration_stops_before_the_install_and_names_the_backup(seed_
 
     deploy_dir = home / DEPLOY.lstrip("/")
     assert "'v2'" not in (deploy_dir / "app.py").read_text()
+
+
+# --- CQ-287: the migration step's own interpreter, never the checkout's
+# unmanaged .venv -------------------------------------------------------------
+
+
+def test_a_migration_never_touches_the_checkouts_own_unmanaged_venv(seed_repo, home):
+    """The occurrence this fixes: alembic/env.py imports store, which (since
+    the Depository PRs 391/394) imports depository, which imports
+    cryptography — a module an unmanaged checkout .venv has no reason to
+    carry, so the real deploy of library PR 395 died with
+    `ModuleNotFoundError: No module named 'cryptography'`. Every fixture
+    repo's `.venv/bin/python` is deliberately broken the same way
+    (STUB_BROKEN_VENV_PYTHON) rather than a working fake alembic, so this
+    migration succeeding at all already proves the installer never reached
+    for it; the empty call log below is the direct assertion."""
+    old, new = "oldrev000001", "newrev000002"
+    repo = seed_repo("v1", alembic_versions={old: None, new: old}, stamp_revision=old)
+    first = run_installer("--repo=" + str(repo), home=home)
+    assert first.returncode == 0, first.stdout + first.stderr
+    db_path = default_db_path(repo)
+
+    (repo / "app.py").write_text("VERSION = 'v2'\n_DRAIN_DEADLINE_SECONDS = 50.0\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "v2, vault still at the old revision")
+
+    result = run_installer("--repo=" + str(repo), home=home)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Migrated" in result.stdout + result.stderr
+
+    assert venv_python_called(home) == [], (
+        "the checkout's own broken .venv/bin/python must never be invoked — "
+        "the migration has to run under the scratch interpreter built from "
+        "requirements.lock instead")
+
+    import sqlite3
+    conn = sqlite3.connect(str(db_path))
+    try:
+        rows = conn.execute("SELECT version_num FROM alembic_version").fetchall()
+    finally:
+        conn.close()
+    assert rows == [(new,)]
+
+
+def test_a_failed_scratch_venv_build_refuses_before_alembic_runs(seed_repo, home, tmp_path):
+    """The scratch interpreter is built from $REPO/requirements.lock before
+    alembic ever runs (CQ-287). A lock entry pip can't satisfy under
+    --require-hashes — the same unhashed-wheel case the staged venv's own
+    pip-flags tests below exercise — must refuse right there, before the
+    vault is ever backed up, rather than falling through to a migration
+    attempt under whatever the checkout's own .venv happens to hold."""
+    old, new = "oldrev000001", "newrev000002"
+    repo = seed_repo("v1", alembic_versions={old: None, new: old}, stamp_revision=old)
+    first = run_installer("--repo=" + str(repo), home=home)
+    assert first.returncode == 0, first.stdout + first.stderr
+    db_path = default_db_path(repo)
+
+    wheel = _write_demo_wheel(tmp_path)
+    (repo / "app.py").write_text("VERSION = 'v2'\n_DRAIN_DEADLINE_SECONDS = 50.0\n")
+    _commit_lock(repo, f"{wheel}\n")
+
+    result = run_installer("--repo=" + str(repo), home=home,
+                            extra_env={"PIP_NO_INDEX": "1"})
+    assert result.returncode != 0, result.stdout + result.stderr
+    combined = result.stdout + result.stderr
+    assert "could not build an interpreter" in combined
+    assert "Hashes are required in --require-hashes mode" in combined
+    assert "backing it up" not in combined
+    assert "Migrated" not in combined
+
+    backups = list(db_path.parent.glob(db_path.name + ".pre-deploy-*"))
+    assert backups == [], "a failed scratch-venv build must never reach the backup step"
+    assert venv_python_called(home) == [], (
+        "the checkout's own broken .venv must never be reached either")
+
+    import sqlite3
+    conn = sqlite3.connect(str(db_path))
+    try:
+        rows = conn.execute("SELECT version_num FROM alembic_version").fetchall()
+    finally:
+        conn.close()
+    assert rows == [(old,)], "the vault must be untouched"
+
+    deploy_dir = home / DEPLOY.lstrip("/")
+    assert "'v2'" not in (deploy_dir / "app.py").read_text()
+
+
+def test_the_migration_venv_is_built_by_the_vaults_own_owner(seed_repo, home):
+    """Round 1 finding (reviewer + security-reviewer, PR #396): building the
+    migration's scratch interpreter under $CURRENT_USER's own $TMPDIR and
+    then handing it to $DB_OWNER would put it somewhere a different
+    account could never have traversed into at all — $TMPDIR is a
+    per-user, mode-700 directory. The fix builds, uses and removes it
+    entirely as $DB_OWNER instead, via the same switch command the
+    backup and the migration itself already go through. This suite's
+    switch-command stub never performs a real account switch (see its own
+    docstring), so what this proves is that the build goes through
+    _run_as_db_owner at all, ahead of the backup — not that a real
+    cross-account permission wall is crossed, which needs a real second
+    account this sandbox does not have."""
+    old, new = "oldrev000001", "newrev000002"
+    repo = seed_repo("v1", alembic_versions={old: None, new: old}, stamp_revision=old)
+    first = run_installer("--repo=" + str(repo), home=home)
+    assert first.returncode == 0, first.stdout + first.stderr
+    db_path = default_db_path(repo)
+
+    (repo / "app.py").write_text("VERSION = 'v2'\n_DRAIN_DEADLINE_SECONDS = 50.0\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "v2, vault still at the old revision")
+
+    result = run_installer("--repo=" + str(repo), home=home,
+                            extra_env={"INSTALL_LIBRARY_TEST_DB_OWNER": "otheruser"})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Migrated" in result.stdout + result.stderr
+
+    calls = switch_calls(home)
+    build_calls = [c for c in calls
+                   if any("install-library-alembic-venv.XXXXXX" in part for part in c)]
+    assert len(build_calls) == 1, f"expected exactly one venv-build switch call, found {calls}"
+    assert build_calls[0][:4] == ["-n", "-u", "otheruser", "--"], (
+        "the venv build must go through the same switch-to-$DB_OWNER path "
+        "as the backup and the migration")
+
+    backup_calls = [c for c in calls if len(c) >= 5 and c[4].endswith("sqlite3")
+                    and any(".backup" in a for a in c)]
+    assert len(backup_calls) == 1, f"expected exactly one backup call, found {calls}"
+    assert calls.index(build_calls[0]) < calls.index(backup_calls[0]), (
+        "the venv must be built before the vault is ever backed up")
+
+    import sqlite3
+    conn = sqlite3.connect(str(db_path))
+    try:
+        rows = conn.execute("SELECT version_num FROM alembic_version").fetchall()
+    finally:
+        conn.close()
+    assert rows == [(new,)]
+
+
+def test_the_migration_venv_is_built_from_the_commits_lock_not_the_working_tree(
+        seed_repo, home, tmp_path):
+    """Round 1 finding (reviewer + security-reviewer, PR #396): every other
+    input this flow reads for the commit being installed — the alembic
+    version scripts, and the staged release's own lock — comes from `git
+    show`/`git archive` against $SHA, never $REPO's working tree (rule
+    7). The migration venv's lock must follow the same rule: committing a
+    lock entry pip cannot satisfy, then OVERWRITING the working tree with
+    a trivially-satisfiable one (never committed) and installing that
+    exact commit via --ref=<sha> (which never reads or requires a clean
+    working tree — rule 1's dirty-tree guard only runs on the branch-pull
+    path) must still fail exactly as the committed, bad lock says it
+    should. Succeeding here would mean the working tree's lock leaked in."""
+    old, new = "oldrev000001", "newrev000002"
+    repo = seed_repo("v1", alembic_versions={old: None, new: old}, stamp_revision=old)
+    first = run_installer("--repo=" + str(repo), home=home)
+    assert first.returncode == 0, first.stdout + first.stderr
+    db_path = default_db_path(repo)
+
+    wheel = _write_demo_wheel(tmp_path)
+    (repo / "app.py").write_text("VERSION = 'v2'\n_DRAIN_DEADLINE_SECONDS = 50.0\n")
+    _commit_lock(repo, f"{wheel}\n")
+    sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    # Left dirty, never committed — a lock pip satisfies trivially (empty).
+    # If the installer ever built the migration venv from $REPO's working
+    # tree instead of $SHA's committed lock, this would let the build (and
+    # the migration) succeed instead of failing on the committed wheel.
+    (repo / "requirements.lock").write_text("")
+
+    result = run_installer("--repo=" + str(repo), f"--ref={sha}", "--allow-non-main",
+                            home=home, extra_env={"PIP_NO_INDEX": "1"})
+    assert result.returncode != 0, result.stdout + result.stderr
+    combined = result.stdout + result.stderr
+    assert "could not build an interpreter" in combined
+    assert "Hashes are required in --require-hashes mode" in combined
+    assert "backing it up" not in combined
+    assert "Migrated" not in combined
+
+    import sqlite3
+    conn = sqlite3.connect(str(db_path))
+    try:
+        rows = conn.execute("SELECT version_num FROM alembic_version").fetchall()
+    finally:
+        conn.close()
+    assert rows == [(old,)], "the vault must be untouched"
+
+
+def test_an_untrusted_python_override_is_refused_before_migrating(seed_repo, home):
+    """Security-reviewer finding, PR #396 round 1: --python used to only
+    select which interpreter BUILDS the staged venv, gated by serve.sh's
+    own `--check` before the swap. Since the same override now also
+    builds the migration's interpreter, which runs `alembic upgrade head`
+    against the LIVE vault before any preflight, an override that fails
+    serve.sh's ownership walk (`--walk`) must refuse right there — before
+    the backup, let alone the migration — rather than only failing its
+    own staged build later. STUB_SERVE_WALK_FAIL stands in for a real
+    untrusted interpreter failing that walk; see STUB_SERVE_SH's own
+    docstring for why this is an env var rather than a marker file."""
+    old, new = "oldrev000001", "newrev000002"
+    repo = seed_repo("v1", alembic_versions={old: None, new: old}, stamp_revision=old)
+    first = run_installer("--repo=" + str(repo), home=home)
+    assert first.returncode == 0, first.stdout + first.stderr
+    db_path = default_db_path(repo)
+
+    (repo / "app.py").write_text("VERSION = 'v2'\n_DRAIN_DEADLINE_SECONDS = 50.0\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "v2, vault still at the old revision")
+
+    result = run_installer("--repo=" + str(repo), home=home,
+                            extra_env={"STUB_SERVE_WALK_FAIL": "1"})
+    assert result.returncode != 0, result.stdout + result.stderr
+    combined = result.stdout + result.stderr
+    assert "ownership walk refuses it" in combined
+    assert "backing it up" not in combined
+    assert "Migrated" not in combined
+
+    backups = list(db_path.parent.glob(db_path.name + ".pre-deploy-*"))
+    assert backups == [], "a refused --python override must never reach the backup step"
+
+    import sqlite3
+    conn = sqlite3.connect(str(db_path))
+    try:
+        rows = conn.execute("SELECT version_num FROM alembic_version").fetchall()
+    finally:
+        conn.close()
+    assert rows == [(old,)], "the vault must be untouched"
 
 
 def test_no_migrate_keeps_todays_schema_refusal(seed_repo, home):
@@ -1979,7 +2261,7 @@ def test_git_archive_excludes_an_untracked_gitignored_credential_file(seed_repo,
     deploy area."""
     repo = seed_repo("v1")
     # Appended, not overwritten — `seed_repo`'s own .gitignore already
-    # ignores .venv/ (the fixture's stub alembic interpreter), and
+    # ignores .venv/ (the fixture's deliberately-broken stub interpreter), and
     # overwriting it here would make that untracked directory show up as
     # dirty on the very next install's own clean-tree check.
     gitignore = repo / ".gitignore"
@@ -2796,6 +3078,150 @@ def test_a_fetch_failure_names_refs_stash_when_present(seed_repo, home, tmp_path
         "this must never remove refs/stash itself")
 
 
+# --- the branch-verify fetch routes through agentctl for a github.com
+# origin (Builder's ssh-to-https move, the machine's own GitHub ssh key going
+# away) — never an ambient credential, and never a fallback on a failed
+# mint. A local origin (every other case in this file) keeps fetching
+# through plain git. ---------------------------------------------------
+
+
+def test_a_github_origin_routes_the_branch_verify_fetch_through_agentctl(
+        seed_repo, home, tmp_path):
+    repo = seed_repo("v1")
+    _git(repo, "remote", "set-url", "origin", "https://github.com/acme/library.git")
+    log = home.parent / "agentctl-calls.log"
+    stub = tmp_path / "stub-agentctl"
+    # Refuses `-C` the way the real `agentctl git` does ("unrecognized
+    # arguments: -C"), and records the directory it ran in, since the
+    # checkout is named by the working directory.
+    stub.write_text(
+        "#!/bin/sh\n"
+        "for a in \"$@\"; do [ \"$a\" = -C ] && {{ echo 'agentctl: error: unrecognized arguments: -C' >&2; exit 2; }}; done\n"
+        "printf '%s %s\\n' \"$(pwd -P)\" \"$*\" >> \"{log}\"\nexit 0\n".format(log=log))
+    stub.chmod(0o755)
+
+    result = run_installer(
+        "--repo=" + str(repo), home=home, sync_origin=False,
+        extra_env={"INSTALL_LIBRARY_TEST_AGENTCTL": str(stub)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert log.exists()
+    calls = log.read_text().splitlines()
+    assert calls == [f"{Path(repo).resolve()} git -R acme/library fetch --quiet origin "
+                      f"+refs/heads/main:refs/remotes/origin/main"]
+
+
+def _fetching_agentctl_stub(tmp_path, log, bare_origin):
+    """An agentctl stub for the two fetch sites whose outcome matters past
+    the call itself: --status's compare and the origin/<branch> refresh.
+    Like the stub above it refuses `-C` and records `pwd -P` and its
+    arguments, and then it performs the fetch it was asked for, from the
+    local bare repository standing in for GitHub, with the refspec it was
+    handed. A test that only logged the call would pass on a script that
+    called agentctl and then read a ref the fetch never wrote."""
+    stub = tmp_path / "stub-agentctl-fetching"
+    stub.write_text(
+        "#!/bin/sh\n"
+        "for a in \"$@\"; do [ \"$a\" = -C ] && {{ echo 'agentctl: error: unrecognized arguments: -C' >&2; exit 2; }}; done\n"
+        "printf '%s %s\\n' \"$(pwd -P)\" \"$*\" >> \"{log}\"\n"
+        "for a in \"$@\"; do refspec=$a; done\n"
+        "exec git fetch --quiet \"{origin}\" \"$refspec\"\n".format(log=log, origin=bare_origin))
+    stub.chmod(0o755)
+    return stub
+
+
+def _advance_origin(repo, origin, clone_dir):
+    _git(repo, "clone", "-q", str(origin), str(clone_dir))
+    _git(clone_dir, "config", "user.email", "t@t")
+    _git(clone_dir, "config", "user.name", "t")
+    (clone_dir / "app.py").write_text("VERSION = 'v2'\n_DRAIN_DEADLINE_SECONDS = 50.0\n")
+    _git(clone_dir, "add", "-A")
+    _git(clone_dir, "commit", "-q", "-m", "v2, pushed to origin only")
+    _git(clone_dir, "push", "-q", "origin", "main")
+    return _git(clone_dir, "rev-parse", "main").stdout.strip()
+
+
+def test_a_github_origin_routes_the_status_compare_fetch_through_agentctl(
+        seed_repo, home, tmp_path):
+    repo = seed_repo("v1")
+    origin = _add_bare_origin(repo, tmp_path)
+    local_sha = _git(repo, "rev-parse", "main").stdout.strip()
+    origin_sha = _advance_origin(repo, origin, tmp_path / "advance-clone-agentctl-status")
+    _git(repo, "remote", "set-url", "origin", "https://github.com/acme/library.git")
+    log = home.parent / "agentctl-calls.log"
+    stub = _fetching_agentctl_stub(tmp_path, log, origin)
+
+    result = run_installer(
+        "--repo=" + str(repo), "--status", home=home, sync_origin=False,
+        extra_env={"INSTALL_LIBRARY_TEST_AGENTCTL": str(stub)})
+    # Nothing is deployed, so --status exits non-zero; it still prints the
+    # main: line, which is the line this fetch feeds.
+    assert f"main: behind origin/main (local {local_sha}, origin {origin_sha})" in result.stdout, (
+        result.stdout + result.stderr)
+    assert log.read_text().splitlines() == [
+        f"{Path(repo).resolve()} git -R acme/library fetch --quiet origin "
+        f"+refs/heads/main:refs/remotes/origin/main"]
+    assert _git(repo, "rev-parse", "main").stdout.strip() == local_sha
+
+
+def test_a_github_origin_routes_the_origin_branch_refresh_fetch_through_agentctl(
+        seed_repo, home, tmp_path):
+    repo = seed_repo("v1")
+    origin = _add_bare_origin(repo, tmp_path)
+    origin_sha = _advance_origin(repo, origin, tmp_path / "advance-clone-agentctl-refresh")
+    _git(repo, "remote", "set-url", "origin", "https://github.com/acme/library.git")
+    log = home.parent / "agentctl-calls.log"
+    stub = _fetching_agentctl_stub(tmp_path, log, origin)
+
+    result = run_installer(
+        "--repo=" + str(repo), "--ref=origin/main", "--allow-non-main", home=home,
+        sync_origin=False, extra_env={"INSTALL_LIBRARY_TEST_AGENTCTL": str(stub)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert log.read_text().splitlines() == [
+        f"{Path(repo).resolve()} git -R acme/library fetch --quiet origin "
+        f"+refs/heads/main:refs/remotes/origin/main"]
+    deploy_dir = home / DEPLOY.lstrip("/")
+    assert f"commit: {origin_sha}" in (deploy_dir / "DEPLOYED_COMMIT").read_text()
+
+
+def test_a_failed_agentctl_mint_refuses_the_branch_verify_fetch_without_falling_back(
+        seed_repo, home, tmp_path):
+    repo = seed_repo("v1")
+    _git(repo, "remote", "set-url", "origin", "https://github.com/acme/library.git")
+    stub = tmp_path / "stub-agentctl-fails"
+    stub.write_text(
+        "#!/bin/sh\n"
+        "echo 'agentctl: cannot mint a read-only GitHub token for acme/library.' >&2\n"
+        "exit 2\n")
+    stub.chmod(0o755)
+
+    result = run_installer(
+        "--repo=" + str(repo), home=home, sync_origin=False,
+        extra_env={"INSTALL_LIBRARY_TEST_AGENTCTL": str(stub)})
+    assert result.returncode != 0
+    combined = result.stdout + result.stderr
+    assert "could not fetch origin to verify local branch" in combined
+    assert "cannot mint a read-only GitHub token" in combined
+    assert not (home / DEPLOY.lstrip("/")).exists()
+
+
+def test_a_local_origin_fetches_without_agentctl(seed_repo, home, tmp_path):
+    """Every other case in this file already proves this (none of them sets
+    INSTALL_LIBRARY_TEST_AGENTCTL), but this makes the contract explicit: a
+    local "origin" (the only kind any fixture here ever has) must never
+    reach for agentctl, even when it would otherwise be available —
+    pointed here at a stub that fails loudly if it is ever invoked."""
+    repo = seed_repo("v1")
+    stub = tmp_path / "stub-agentctl-must-not-run"
+    stub.write_text("#!/bin/sh\necho 'agentctl must not run for a local origin' >&2\nexit 1\n")
+    stub.chmod(0o755)
+
+    result = run_installer(
+        "--repo=" + str(repo), home=home,
+        extra_env={"INSTALL_LIBRARY_TEST_AGENTCTL": str(stub)})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "agentctl must not run" not in (result.stdout + result.stderr)
+
+
 # --- assess the checkout before pulling (2026-10-08 ruling: "assesses git,
 # pulls -ff if necessary, runs a migration if needed, then does the
 # install") — every case below is on the default ref (main, checked out),
@@ -3101,10 +3527,11 @@ def test_a_matching_template_with_no_record_writes_the_record(seed_repo, home):
 # does not expand `$HOME` or `~` in a plist it loads. The two cases below are
 # this file's one exception to "never this checkout" in the module
 # docstring: they read the real, checked-in templates directly (same as
-# test_launchd_plist.py, test_cold_tier_plist.py and
-# test_cert_expiry_check_plist.py already do), because the thing under test
-# is the renderer's behavior on those specific three files, not the
-# installer's deploy-from-a-repo path a fixture repo exists to isolate. -----
+# test_launchd_plist.py, test_cold_tier_plist.py,
+# test_cert_expiry_check_plist.py and test_discard_sweep_plist.py already
+# do), because the thing under test is the renderer's behavior on those
+# specific four files, not the installer's deploy-from-a-repo path a
+# fixture repo exists to isolate. -----
 
 LAUNCHD_DIR = Path(__file__).resolve().parent.parent / "launchd"
 PLIST_HOME_PLACEHOLDER = "@@LIBRARY_HOME@@"
@@ -3114,13 +3541,14 @@ PLIST_HOME_PLACEHOLDER = "@@LIBRARY_HOME@@"
     "com.convivy.library.plist",
     "com.convivy.library.cold-tier.plist",
     "com.convivy.library.cert-expiry-check.plist",
+    "com.convivy.library.discard-sweep.plist",
 ])
 def test_render_plist_matches_a_literal_substitution_of_the_home_placeholder(plist_name):
     """`--internal-render-plist` is install-library's own hidden entry point
     for the substitution the real install path runs on every plist it
     writes (the real install compares and writes rendered content only,
     never the raw template). Here it is run, against a fixed,
-    synthetic home, directly on each of the three checked-in templates and
+    synthetic home, directly on each of the four checked-in templates and
     checked against the simplest possible independent oracle: a plain
     `str.replace` of that same template's own text, for that same home —
     what the current file's content literally is for that home, with no
@@ -3133,10 +3561,17 @@ def test_render_plist_matches_a_literal_substitution_of_the_home_placeholder(pli
         f"test or the template has drifted")
     fixed_home = "/srv/fixture-home"
     expected = template_text.replace(PLIST_HOME_PLACEHOLDER, fixed_home)
+    # 60s, not 10s: this is microseconds of real work (an awk substitution),
+    # but CI's always-run batch (tests/subprocess_untraced.txt) puts every
+    # subprocess-spawning file in this suite into the same -n 4 run on a
+    # 4-vCPU box with no spare core, so a fork/exec here can queue behind
+    # another worker's much heavier one. This exact call timed out at 10s
+    # in CI run 42414818914 with nothing else wrong; the other three
+    # `--internal-*` calls below share the same contention and the same fix.
     result = subprocess.run(
         [str(INSTALLER), "--internal-render-plist", str(template_path)],
         env={**os.environ, "HOME": fixed_home},
-        capture_output=True, text=True, timeout=10, check=True)
+        capture_output=True, text=True, timeout=60, check=True)
     assert result.stdout == expected
 
 
@@ -3150,7 +3585,7 @@ def test_render_plist_leaves_a_placeholder_free_template_untouched(tmp_path):
     result = subprocess.run(
         [str(INSTALLER), "--internal-render-plist", str(plain)],
         env={**os.environ, "HOME": "/srv/fixture-home"},
-        capture_output=True, text=True, timeout=10, check=True)
+        capture_output=True, text=True, timeout=60, check=True)
     assert result.stdout == plain.read_text()
 
 
@@ -3172,7 +3607,7 @@ def test_render_plist_copies_a_home_with_special_characters_verbatim(
     result = subprocess.run(
         [str(INSTALLER), "--internal-render-plist", str(template)],
         env={**os.environ, "HOME": home},
-        capture_output=True, text=True, timeout=10, check=True)
+        capture_output=True, text=True, timeout=60, check=True)
     assert result.stdout == template.read_text().replace(
         PLIST_HOME_PLACEHOLDER, home)
 
@@ -3238,7 +3673,7 @@ def test_env_parser_reads_only_the_real_environment_block_from_a_captured_fixtur
     result = subprocess.run(
         [str(INSTALLER), "--internal-launchctl-env-pairs"],
         input=FIXTURE_LAUNCHCTL_PRINT.read_text(),
-        capture_output=True, text=True, timeout=10, check=True)
+        capture_output=True, text=True, timeout=60, check=True)
     pairs = dict(line.split("=", 1) for line in result.stdout.splitlines() if line)
 
     assert pairs == {

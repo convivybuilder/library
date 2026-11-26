@@ -637,6 +637,46 @@ check_store_path() {
     require_private_path "$_csp_path" "$_csp_what"
 }
 
+# The two WAL sidecars only. SQLite deletes a database's -wal and -shm the
+# moment the last connection closes, so between check_store_path's `[ -e ]`
+# above and the walk's own stat of the leaf, the file this is naming can go
+# from present to gone — measured on 2026-11-07, when the deploy watcher's
+# install of library PR 354 hit exactly this and `check_store_path` refused
+# LIBRARY_DB's -shm file with "cannot stat ... — refusing", though the live
+# service was never missing anything: the sidecar had simply finished being
+# deleted by the time the walk got to it. That is the same "has not written
+# yet" case the comment above already carves out, the other way round: a
+# sidecar gone BY the time of the failure is not this guard's business
+# either, so this treats it as nothing to check rather than a refusal.
+#
+# A WALK THAT FAILS WHILE THE SIDECAR IS STILL THERE IS REFUSED EXACTLY AS
+# BEFORE, same message, same exit status (78, every `die` in this file).
+# `require_private_path` itself calls `exit` on refusal rather than
+# returning (see the IN TWO STEPS comment above on why `die`'s `exit` only
+# ever reaches as far as its own subshell), so this calls it inside the
+# `$( )` below rather than directly: the `exit` lands on that subshell
+# instead of this script, and this decides, from the path's state after
+# the fact, whether to re-raise it.
+check_sidecar_path() {
+    _csp_path="$1"
+    _csp_what="$2"
+    [ -e "$_csp_path" ] || return 0
+
+    if _csp_err=$( { require_private_path "$_csp_path" "$_csp_what"; } 2>&1 1>/dev/null ); then
+        return 0
+    else
+        _csp_status=$?
+    fi
+
+    if [ -e "$_csp_path" ]; then
+        printf '%s\n' "$_csp_err" >&2
+        exit "$_csp_status"
+    fi
+
+    echo "serve: $_csp_what disappeared during the check, between the existence test and the walk — not a refusal; sqlite removes a WAL sidecar once its last connection closes" >&2
+    return 0
+}
+
 _guarded_home="$(guarded_env HOME)"
 [ -n "$_guarded_home" ] || _guarded_home="$HOME"
 
@@ -644,8 +684,8 @@ _g_library_db="$(guarded_env LIBRARY_DB)"
 if [ -n "$_g_library_db" ]; then
     check_store_path "$(dirname "$_g_library_db")" "the directory holding LIBRARY_DB"
     check_store_path "$_g_library_db" "LIBRARY_DB"
-    check_store_path "$_g_library_db-wal" "LIBRARY_DB's -wal file"
-    check_store_path "$_g_library_db-shm" "LIBRARY_DB's -shm file"
+    check_sidecar_path "$_g_library_db-wal" "LIBRARY_DB's -wal file"
+    check_sidecar_path "$_g_library_db-shm" "LIBRARY_DB's -shm file"
 fi
 
 _g_vectors_db="$(guarded_env LIBRARY_VECTORS_DB)"

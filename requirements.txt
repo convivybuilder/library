@@ -36,6 +36,14 @@ fastembed==0.8.0
 alembic==1.18.5
 SQLAlchemy==2.0.51
 
+# `person_save.py` verifies a Deck signing certificate and an Orient
+# statement's signature (platform/contracts/library-protocol §2.2) with
+# this package, in process, rather than by shelling out to whichever
+# `openssl` a `PATH` lookup resolves on the account running this service —
+# a binary the account itself can replace, and whose `verify(1)` subcommand
+# also consults its process's own default trust store unless told not to.
+cryptography==50.0.2
+
 # `load_crew_registry.py` parses the knowledge repository's profile YAML
 # (issue_01M19QP8S0QPKM0MN7XHYWNGKY). Already resolving transitively through
 # fastembed==0.8.0 above — checked 2026-09-06, the deploy venv carries

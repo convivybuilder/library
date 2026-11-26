@@ -124,7 +124,8 @@ TIER_SIZES_CACHE_TTL_SECONDS = 60.0
 TIER_HOT = "hot"
 TIER_COLD = "cold"
 TIER_VECTORS = "vectors"
-TIERS = (TIER_HOT, TIER_COLD, TIER_VECTORS)
+TIER_DEPOSITORY = "depository"
+TIERS = (TIER_HOT, TIER_COLD, TIER_VECTORS, TIER_DEPOSITORY)
 
 # How far back `_ingestion` looks to measure today's rate. Long enough that a
 # quiet day does not read as a stalled system, short enough that the rate
@@ -198,11 +199,29 @@ def reset_tier_sizes_cache() -> None:
         _tier_sizes_cache = None
 
 
+def _depository_bytes(conn) -> int:
+    """Logical bytes the Depository's catalogue records for every row it
+    holds — `body_bytes + meta_bytes`, recorded at deposit time
+    (archives-depository.md §3, Depository slice 3: "storage_report.report
+    adds a depository tier from body_bytes + meta_bytes").
+
+    **Not a `dbstat` measurement, unlike the other three tiers.** The data
+    this describes lives on the device, outside every file this module's
+    `dbstat` walk can reach — the catalogue's own recorded sum is the only
+    physical fact available about it. `depository_catalogue` lives in
+    `main`, so this needs no attach.
+    """
+    row = conn.execute(
+        "SELECT COALESCE(SUM(body_bytes + meta_bytes), 0) "
+        "FROM main.depository_catalogue").fetchone()
+    return row[0] or 0
+
+
 def tier_sizes(conn, *, now: float | None = None) -> dict[str, int]:
     """Current size in bytes of each tier: the hot `signals` table in
-    `main`, the cold `signals` table in the attached `cold` schema, and
+    `main`, the cold `signals` table in the attached `cold` schema,
     `library_vectors` alone (never `signal_vectors`) in the attached
-    `vecdb` schema.
+    `vecdb` schema, and the Depository's catalogue (`_depository_bytes`).
 
     `cold` and `vecdb` must already be attached on `conn` — this function
     does not attach either, so a caller that could not attach one reports
@@ -224,6 +243,7 @@ def tier_sizes(conn, *, now: float | None = None) -> dict[str, int]:
             TIER_HOT: _schema_bytes(conn, "main", "signals"),
             TIER_COLD: _schema_bytes(conn, store.COLD_SCHEMA, "signals"),
             TIER_VECTORS: _schema_bytes(conn, "vecdb", vectors.VEC_TABLE),
+            TIER_DEPOSITORY: _depository_bytes(conn),
         }
         _tier_sizes_cache = (now, fresh)
         return fresh
@@ -536,6 +556,13 @@ def report(conn, *, source: str, where: str, params: list,
             TIER_VECTORS: _project_forward(
                 sizes[TIER_VECTORS], vectors_rate_at_scale, now=now,
                 threshold_bytes=threshold_bytes.get(TIER_VECTORS)),
+            # Growth is always 0: nothing ingests into the Depository yet —
+            # the mover that would (`depository_tier.py`) is slice 5 — so
+            # there is no rate to measure, unlike the other three tiers'
+            # ingestion-derived figures above.
+            TIER_DEPOSITORY: _project_forward(
+                sizes[TIER_DEPOSITORY], 0, now=now,
+                threshold_bytes=threshold_bytes.get(TIER_DEPOSITORY)),
         }
         reported_project_count = current_project_count
     else:

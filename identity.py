@@ -9,24 +9,36 @@ and the client's job is to present a credential and read a refusal.
 capability set, so a token whose role nobody has thought about can do nothing
 rather than everything.
 
-Until Phase 5 this reads a plaintext token file — by default the Library's own
+This still reads a plaintext token file — by default the Library's own
 (`~/.library/api-tokens.json`), and on macstudio today the same file Orient does,
 since `LIBRARY_API_TOKENS` points there — so the shadow can be verified with
-the callers that already exist rather than a parallel set nobody uses. §7's
-`POST /tokens/redeem` replaces it, and at that point the identity arrives in a
-token the Library minted rather than a file both processes read.
+the callers that already exist rather than a parallel set nobody uses. **§7's
+`POST /tokens/redeem` does not replace it; the two paths run side by side.** A
+bearer value with the `card.` prefix (`credential_binding.CARD_PREFIX`) never
+reaches this file or the approved-client one — it goes straight to
+`_resolve_card`, which reads `library_cards` by the secret's hash, the
+identity the Library itself minted at redemption
+(library/specs/library-card-credential-and-revocation-plan §2). Everything
+else still resolves the way this module always has — except a `sha256:<hex>`
+key, which `mint_credential.py --hashed` writes in place of a plain token so
+the plaintext never sits in either file (`_match_entry`, platform/decisions/
+0107); a plain key is still matched exactly as before.
 """
 from __future__ import annotations
 
 import datetime as _dt
 import hashlib
+import hmac
 import json
 import os
 import re
+import sqlite3
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import credential_binding
+import library_cards
 import store
 
 
@@ -50,14 +62,19 @@ TOKENS = resolve_tokens()
 # that file — RAW TOKEN → {name, products} — and every entry here resolves to
 # `kind = "approved_client"`.
 #
-# **THE KEY IS THE BEARER TOKEN ITSELF, NOT A HASH OF IT.** `resolve()` below
-# looks the incoming token up with `_client_tokens().get(token)`, and `_tokens()`
-# is keyed the same way, so both of these files are plaintext secret stores and
-# must be protected as such — 0600, in a 0700 directory. This comment said "token
-# hash" until 2026-09-18, which is the dangerous direction to be wrong in: a
-# reader who believes the file holds only digests has no reason to guard it, and
-# `credential_bindings` storing a real SHA-256 makes the claim plausible. Every
-# existing test fixture and `bootstrap_library.py` key it by the raw token.
+# **THE KEY IS THE BEARER TOKEN ITSELF, NOT A HASH OF IT — WITH ONE NAMED
+# EXCEPTION.** `resolve()` below looks the incoming token up with
+# `_match_entry(_client_tokens(), token)`, and `_tokens()` is keyed the same
+# way, so both of these files are plaintext secret stores and must be
+# protected as such — 0600, in a 0700 directory — for every entry whose key
+# is not the `sha256:<hex>` shape `mint_credential.py --hashed` writes
+# (`_match_entry`, `HASHED_KEY_RE`). This comment said "token hash" until
+# 2026-09-18, which is the dangerous direction to be wrong in: a reader who
+# believes the file holds only digests has no reason to guard it, and
+# `credential_bindings` storing a real SHA-256 makes the claim plausible.
+# Every existing test fixture and `bootstrap_library.py` key it by the raw
+# token, and still do — `--hashed` is a minting-time choice, not a new
+# default.
 CLIENT_TOKENS = Path(os.environ.get(
     "LIBRARY_CLIENT_TOKENS", str(Path.home() / ".library" / "client-tokens.json")))
 
@@ -87,6 +104,28 @@ ROLE_CAPS: dict[str, frozenset[str]] = {
                          "roster.read", "bundle.issue", "bundle.redeem",
                          "signing.verify"}),
 }
+
+# **A LITERAL FOUR-CAPABILITY SET, NEVER DERIVED FROM `agent`** (library epic
+# E46, issue_01M7EA621HHHRG8PJ10G798FXF, the operator's ruling in Deck,
+# 2026-11-14: "build to them exactly; do not widen or narrow the capability
+# set"). `agent` grants far more than these four, and writing `reader` as an
+# expression over `agent`'s set — a subset, a filtered copy — would let a
+# later capability added to `agent` decide whether a reader gains it too,
+# silently, the moment somebody edits a dict nowhere near this one.
+# `customer_reader` and `orchestrator` below are unions over `agent` because
+# each is supposed to track every capability `agent` carries plus one more; a
+# reader is the opposite case, a role whose whole reach is these four
+# capabilities and nothing `agent` does or ever will hold alongside them.
+#
+# **EVERY WRITE CAPABILITY IS ABSENT, STRUCTURALLY**: no `item.create`,
+# `item.claim`, `item.resolve`, `item.comment`, `course.write`,
+# `signal.create`, `reference.checkout` or `reference.admit`.
+# `resolve_capabilities` reads this literal set and nothing an entry's
+# `grants` might add can widen it, because `_entry_capabilities` refuses a
+# `grants` field on a `reader` entry outright (see its own comment below) —
+# there is no second path onto a capability this line does not name.
+ROLE_CAPS["reader"] = frozenset(
+    {"item.read", "course.read", "signal.read", "reference.read"})
 
 # **`signing.verify` GATES `GET /signing-certificates/{fingerprint}`**
 # (platform/contracts/library-protocol §2.2), the read `kb apply` makes to
@@ -187,12 +226,142 @@ ROLE_CAPS: dict[str, frozenset[str]] = {
 # readability is Orient's own question to answer, not an act reserved to a
 # verified human's client.
 #
+# **`reference.sync` GATES ALL THREE OF `GET /reference/sync`, `POST
+# /reference/sync/repository` AND `POST /reference/sync/index`**
+# (library/specs/reference-room-sync-over-the-listener §2). The three routes
+# let a Library running in its own account receive the Reference Room's
+# index as rows and the knowledge repository as a git bundle, and together
+# they can overwrite `LIBRARY_KB_INDEX` and fetch into `LIBRARY_KB_REPO` — a
+# capability every `agent` or `system` credential holding it could use to
+# make the served index and repository say whatever it sends, which is why
+# it is not on either role.
+#
+# **ON NO ROLE SET AT ALL, for `machine.verify`'s reason above**: the spec
+# names one caller, the account running `agentctl kb sync`, and nothing
+# argues for handing every `agent` and `system` credential on the machine —
+# a dispatched coder included — a write that replaces the Reference Room's
+# served content.
+#
+# **GRANTED ONLY THROUGH AN ENTRY'S OWN `grants`**, the same path
+# `machine.verify` takes: Shipwright's install step mints it for the one
+# credential that runs `kb sync`. Not human-reserved: syncing the Reference
+# Room is that credential's own question to answer, not an act reserved to a
+# verified human's client. On a single-account install nothing holds this
+# grant, so all three routes answer 403 and neither `LIBRARY_KB_INDEX` nor
+# `LIBRARY_KB_REPO` can be overwritten over the listener at all.
+#
 # `registry.read` is the fourth member; its own comment block, below, says
 # why. `token.revoke` and `token.read` are the fifth and sixth; theirs
-# follows `registry.read`'s.
+# follows `registry.read`'s. `reference.sync`, the seventh, is explained
+# above. `item.merge_reconcile` is the eighth; its own comment block follows
+# `token.revoke`'s. `reference.person_save`, the ninth, is explained next.
+#
+# **`reference.person_save` GATES `POST /reference/person-saves`**
+# (platform/contracts/library-protocol §2.2, platform/decisions/0104). The
+# route verifies a Deck signature or an Orient statement against inputs this
+# process alone holds, then commits and pushes inside the Library's own
+# account — the knowledge write credential decision 0104 moves out of every
+# agent's reach. Holding this capability lets a caller SUBMIT a save; only a
+# proof that verifies makes it land, so the capability is not itself a write
+# grant the way `signing.write`/`machine.write` are.
+#
+# **ON NO ROLE SET AT ALL, for `machine.verify`'s reason above**: the
+# contract names one caller, the Bosun's `agentctl kb apply`, and nothing
+# argues for handing every `agent` or `system` credential on the machine —
+# a dispatched coder included — a route that commits and pushes to the
+# knowledge repository's main under a credential agents never hold.
+#
+# **GRANTED ONLY THROUGH AN ENTRY'S OWN `grants`** (`mint_credential.py
+# --file agents --name <name> --grants reference.person_save --withholds
+# <every capability the agent role grants>`), the same path `machine.verify`
+# and `reference.sync` take: one token-file credential, minted for `kb
+# apply` alone, holding `reference.person_save` and nothing else.
+#
+# **MINTED WITH NO `--crew`.** A crew credential resolves only while the
+# project registry holds that crew's row (its entity is read from there on
+# every request), and an install with no such crew refuses the token with
+# 401. Shipwright's rehearsal r52 of Orient's account move hit exactly that
+# with `--crew bosun` on an install that has no Bosun crew. The route reads
+# the caller's identity only for this capability: the lease it takes is
+# held by the request's `owner`, and the commit's `KB-Write` and
+# `KB-Person` trailers carry that owner and the person the proof verified,
+# so a crew on this credential would attribute nothing. **Not a
+# library card** (§2.6) — the five fixed capabilities `ROLE_CAPS
+# ["library_card"]` lists are the whole of that kind's reach, and this
+# route's caller authenticates as whichever of `agent`/`system` its own
+# credential resolves to, narrowed by `withholds` down to this one
+# capability.
+#
+# **NOT HUMAN-RESERVED.** Submitting a save for verification is the Bosun's
+# own service credential's question to answer, not an act ADR-0038 reserves
+# to a verified human's client — the human-ness of the save is what the
+# proof itself attests, not the credential that forwards it.
+#
+# `reference.person_save`, the ninth, is explained above; `item.signed_act`,
+# the tenth, follows.
+#
+# **`item.signed_act` GATES A SIGNED PROOF ON `POST /items/{item_id}/approve`,
+# `/decline` AND `/model`** (platform/contracts/library-protocol §2.2's
+# "Signed item acts", the 2026-11-06 amendment to platform/decisions/0087).
+# Holding it, alongside `course.write` on `/approve` and `/decline`, lets a
+# caller ATTEMPT one of the three acts by a signed proof instead of the
+# route's ordinary reserved capability; only a proof that verifies — a
+# Touch ID press by a registered signing certificate — makes the act land,
+# so this capability is not itself `epic.approve`/`item.model` by another
+# name, the same "submitting is not landing" shape `reference.person_save`
+# has.
+#
+# **NEVER GATED ON `ident.kind == "human"`, AND NEVER WILL BE**
+# (platform/decisions/0087's own trap section): `resolve()` produces no such
+# kind, for Deck's credential or any other, so the gate is this capability,
+# full stop — the proof's certificate is what stands for the human.
+#
+# **ON NO ROLE SET AT ALL, for `machine.verify`'s reason above**: handing
+# every `agent`/`system`/`approved_client` credential a second way into
+# `/approve`/`/decline`/`/model` would widen exactly what the 2026-11-06
+# amendment narrows Deck's bearer away from. **NOT HUMAN-RESERVED either**,
+# for the same reason `reference.person_save` is not: the human-ness of the
+# act is what the certificate's proof attests, not a fact about the
+# credential that carries it, so an entry of kind `agent` or `system` may
+# name it in `grants` (`_entry_capabilities`'s human-reserved refusal never
+# applies to a capability outside `HUMAN_RESERVED_CAPS`).
+#
+# **GRANTED ONLY THROUGH AN ENTRY'S OWN `grants`**, the path every
+# capability above takes: Deck's own client-token entry is re-minted with
+# `--grants item.signed_act --holds-reserved=` once this route serves these
+# proofs and Deck sends them (the epic's own rollout order) — narrowing Deck
+# off `epic.approve` and `item.model` at the same moment it gains this one.
+# Until that re-mint, Deck's unnarrowed entry reaches `/approve`, `/decline`
+# and `/model` exactly as it does today, through the reserved capability
+# each already requires; a request that also carries a proof is checked as
+# a signed act all the same; see the contract section itself for that
+# rollout detail.
+
+# **`theme.write` GATES `PUT /themes/palette` AND `PUT /projects/{slug}/
+# theme`** (CQ·272, platform/contracts/library-protocol §6.10). Deck computes
+# a crew's theme and the colours each theme name stands for; these two
+# routes are the one write surface that lets it hand both to the Library,
+# which stores what it is given and checks only the shapes §6.10 states.
+#
+# **ON NO ROLE SET AT ALL, for `machine.verify`'s reason above**: handing
+# this to every `agent` or `system` credential would let any dispatched
+# coder overwrite the palette or a project's theme, which is not a reach
+# anything but Deck's own credential needs.
+#
+# **GRANTED ONLY THROUGH AN ENTRY'S OWN `grants`** (`mint_credential.py
+# --grants theme.write`), the path `machine.verify` takes: the Deck app's
+# entry in the client-token file is re-minted with this grant once §6.10 is
+# served (the section's own rollout note), and nothing else holds it today.
+#
+# **NOT HUMAN-RESERVED.** Deck's own computation of a theme and a palette is
+# that service's question to answer, not an act ADR-0038 reserves to a
+# verified human's client.
 GRANT_ONLY_CAPS = frozenset({"machine.verify", "ledger.spend.subscription",
                              "signal.post_draft", "registry.read",
-                             "token.revoke", "token.read"})
+                             "token.revoke", "token.read",
+                             "reference.sync", "item.merge_reconcile",
+                             "reference.person_save", "item.signed_act",
+                             "theme.write"})
 
 # **`roster.read` GATES `GET /roster`, `GET /profiles` AND `GET /profiles/
 # {project}/{variant}`** (issue_01M19QPV0J72EK1NDB0H8KT5EM), the read
@@ -269,6 +438,34 @@ GRANT_ONLY_CAPS = frozenset({"machine.verify", "ledger.spend.subscription",
 # **NOT HUMAN-RESERVED.** Ending or reading a card is a question the
 # Bosun's own service credential answers, not an act ADR-0038 reserves to a
 # verified human's client.
+
+# **`item.merge_reconcile` GATES `POST /items/{item_id}/merge-reconcile`**
+# (platform/contracts/library-protocol §6.9), the route that closes a
+# `pr-open` item once its own linked PR has merged, confirmed on GitHub by
+# the caller. It ends the live lease taken for that item — whoever holds
+# it, whatever crew it is recorded under — which is the reserved act
+# ADR-0026 otherwise puts behind a human: every other route refuses to
+# break another holder's live lease, and `/release` and `/checkout` both
+# refuse `force` from a non-human caller.
+#
+# **ON NO ROLE SET AT ALL, for `machine.verify`'s reason above.** Handing
+# this to every `agent` or `system` credential would let any dispatched
+# coder end any other session's hold by naming the right item, which is
+# exactly the breach ADR-0026 reserves to a human. Not human-reserved
+# either: the credential that holds it is not an `approved_client` acting
+# for a verified human, it is the one service credential minted for this
+# one job, and §6.9 trusts it because the caller — not the Library —
+# confirmed the merge on GitHub first.
+#
+# **GRANTED ONLY THROUGH AN ENTRY'S OWN `grants`** (`mint_credential.py
+# --grants item.merge_reconcile --file agents --crew bosun --withholds
+# <every agent-role capability except item.read>`), the path
+# `machine.verify` and `token.revoke` take above: a deliberate, auditable
+# grant to the Keel's merge-reconcile job alone, holding `item.read` and
+# `item.merge_reconcile` and nothing else. `item.read` needs no `--grants`
+# of its own — it is already in `ROLE_CAPS["agent"]`, and `--withholds`
+# leaves it the one `agent`-role capability standing. The issue-pr-reconcile
+# job's credential and `agent-platform-token` do not hold either.
 
 # **`bundle.issue` AND `bundle.redeem` GATE `POST /bundles` AND `POST
 # /bundles/redeem`** (issue_01M2VCWQXTF5EGHD1X1J3P4RTJ), the individuation
@@ -463,6 +660,28 @@ ROLE_CAPS["orchestrator"] = ROLE_CAPS["agent"] | frozenset(
 # because a `registrar` holds it by role, not by grant.
 ROLE_CAPS["registrar"] = frozenset({"registry.write"})
 
+# **A LITERAL ONE-CAPABILITY SET, NOT A UNION** — `scope_operator` holds
+# `registry.scope` and nothing else (platform/decisions/0107, library's
+# read-scope slice 1, CQ·282). It is the credential the operator's
+# `sudo agentctl crew-scope` mints into, through this file's `--hashed`
+# minting path, so that the plaintext token exists only in the root-owned
+# file that command reads — no agent process holds it, and no agent session
+# can run `sudo` to mint one.
+#
+# **Not on `system` or `agent`, and no other role may carry it.** Widening
+# `registry.scope` to an ordinary `agent` or `system` credential would let
+# any dispatched coder narrow or widen any crew's own read scope, which is
+# exactly the operator-only act decision 0107 reserves. `_entry_capabilities`
+# refuses a `grants` entry naming it for any kind but `scope_operator`, the
+# same shape `roster.write`/`registry.write` are refused for any kind but
+# `orchestrator`.
+#
+# **Not human-reserved.** Setting a crew's read scope is the operator's own
+# root-run command's question to answer, not an act ADR-0038 reserves to a
+# verified human's client acting through the Library's ordinary credential
+# boundary — the root-only minting path is what reserves it instead.
+ROLE_CAPS["scope_operator"] = frozenset({"registry.scope"})
+
 # **A LITERAL ONE-CAPABILITY SET, NOT A UNION** — `review_record_writer` holds
 # `review_record.create` and nothing else (CQ·237, issue_01M5QE987V342E9NX422BTWW8J).
 # This is the credential the Bosun gives a private dispatch's verdict-only
@@ -483,6 +702,59 @@ ROLE_CAPS["registrar"] = frozenset({"registry.write"})
 # through.
 ROLE_CAPS["review_record_writer"] = frozenset({"review_record.create"})
 
+# **A LITERAL ONE-CAPABILITY-SHAPE SET, NOT A UNION, AND NEVER NAMEABLE BY A
+# TOKEN FILE** — `library_card` holds exactly the five capabilities
+# library/specs/library-card-credential-and-revocation-plan §3 lists, and
+# `_resolve_card` is the only place that ever constructs an `Identity` of this
+# kind. There is no entry in either token file to grant or withhold against:
+# `_resolve_card` builds the `Identity` directly from the `library_cards` row,
+# so `grants`/`withholds` on this role are reachable only if some future
+# caller started passing them to that constructor, which nothing does today.
+#
+# **`item.read` here still reaches only the card's one product**, through
+# `Identity.products` exactly as every other role's does — this role is not
+# how a card's `item.read` is narrowed to one WORK ITEM (that is `item_id`,
+# checked once in `app._identify`, §3's "enforced once" paragraph). The operator ruled
+# on 2026-11-06 that a card's `item.read` reaches one project for now ("let's
+# try one project for now, we can expand it later if needed") — widening it is
+# a version 2 change once a client exists (plan §10).
+#
+# **`item.claim`, `item.resolve` and `item.comment` are likewise product-wide
+# by role**, and it is `app._identify`'s own `item_id` check — not this table
+# — that narrows every non-GET route under `/items/{item_id}` to the one item
+# a card's slip was checked out for. A role table has no way to express
+# "this capability, but only against one row"; that is exactly why the check
+# lives beside the route dispatch rather than here.
+#
+# **`reference.read` is listed here and can still be absent from
+# `resolve_capabilities(ident).caps`** — `_resolve_card` withholds it when the
+# slip carried no profile, because an unscoped `reference.read` would read the
+# whole Reference Room (`ident.profile is None` means "no ceiling" to every
+# other caller of `_bound_scope_clause`), which is not what a card with
+# nothing to scope to should get. The capability's presence in `ROLE_CAPS`
+# is what lets a card with a profile reach it at all; `withholds` is what
+# keeps a card without one from reaching it by the "no ceiling" default.
+#
+# **Confirmed against real traffic rather than assumed** (plan §10): of 9,320
+# runs the Bosun dispatched since 2026-10-07, 124 called `issue_checkout` or
+# `issue_claim` — the population that would hold a card. Two called a signal
+# tool and none called a Course tool; the Bosun accepts a 403 on those with no
+# fallback to another credential, so this table grants neither.
+#
+# **Deliberately absent: `ledger.spend`, `ledger.read`, `token.redeem`,
+# `bundle.*`, `token.revoke`, `token.read`, `item.create`, `signal.*`,
+# `course.*`, `reference.checkout`, `reference.admit` and `merge.*`.** A
+# revoked card must not lose a spend report, so `ledger.spend` stays on the
+# Bosun's own reporting credential rather than the card that might be revoked
+# mid-run; `ledger.read` is absent because the Bosun's token epic says an
+# agent never learns its project's standing from a credential; a card cannot
+# make or end a credential (`token.*`, `bundle.*`); and `item.create` is
+# absent per library/decisions/0003 (only a co credential, the operator's login and
+# Deck create a work item). No clause names any of the rest.
+ROLE_CAPS["library_card"] = frozenset(
+    {"item.read", "item.claim", "item.resolve", "item.comment",
+     "reference.read"})
+
 # **WHICH `kind` VALUES A TOKEN FILE MAY NAME, AND `approved_client` IS NOT ONE
 # OF THEM.** `api-tokens.json` is the Library's own agent/system credential
 # store; a kind there that minted an approved client would let that file grant
@@ -498,10 +770,23 @@ ROLE_CAPS["review_record_writer"] = frozenset({"review_record.create"})
 # Bosun-side. `review_record_writer` is nameable the same way, for the Bosun
 # to mint when it dispatches a private crew's review. `registrar` is nameable
 # the same way, for the one credential agent-platform's crew registration
-# presents (CQ·246).
+# presents (CQ·246). `reader` is nameable the same way too (library epic
+# E46): `mint_credential.py --kind reader` writes an entry naming it, and
+# `_entry_capabilities` below refuses that entry a `grants` field, so naming
+# the kind is the only lever this file gives a reader entry at all.
+# `scope_operator` is nameable the same way, for the one root-owned
+# credential the operator's `sudo agentctl crew-scope` mints and reads
+# (platform/decisions/0107); `mint_credential.py` refuses `--kind
+# scope_operator` without `--hashed`, so naming the kind alone is not
+# enough to write a usable entry.
 NAMEABLE_KINDS = frozenset({"system", "customer_reader", "orchestrator",
-                            "review_record_writer", "registrar"})
+                            "review_record_writer", "registrar", "reader",
+                            "scope_operator"})
 assert "approved_client" not in NAMEABLE_KINDS
+# `library_card` is minted by `_resolve_card` alone, off a `library_cards`
+# row — never by a token file entry's `kind` field — for the same reason
+# `approved_client` is excluded above (plan §3).
+assert "library_card" not in NAMEABLE_KINDS
 
 # EVERYTHING `system` HOLDS, PLUS THE HUMAN-RESERVED CAPABILITIES (ADR-0038).
 # A union rather than a third literal set, so the two cannot drift apart the way
@@ -756,6 +1041,18 @@ class Identity:
     actor: str
     kind: str
     products: frozenset[str] = field(default_factory=frozenset)
+    # None for an `Identity` built directly (every test fixture, and
+    # `load_crew_registry`'s own orchestrator identities); `/whoami` then
+    # falls back to `products` itself. `resolve()` always sets this to the
+    # entry's own `products` BEFORE narrowing, whether or not an entity was
+    # found — §2.7's `GET /whoami` paragraph: "`products` stays the entry's
+    # own list, so a client can tell its configured scope from the entity
+    # that narrows it." `products` above carries the NARROWED set (a no-op
+    # narrowing, so identical to this field, when no entity was found) — the
+    # one `in_scope`/`_scope_clause` and every other scope helper read — so
+    # this is the one field that exists solely for that one route to show
+    # the pre-narrowing value beside it.
+    entry_products: frozenset[str] | None = None
     grants: frozenset[str] = field(default_factory=frozenset)
     withholds: frozenset[str] = field(default_factory=frozenset)
     # None: the entry has no `holds_reserved`, and the credential holds every
@@ -779,6 +1076,32 @@ class Identity:
     # agents-file entry — never on a client, which is Orient, Deck or the
     # Bosun's own machine credential rather than one crew's.
     crew: str | None = None
+    # None when this credential has no entity (§2.7 rule 3): every
+    # credential today, every approved client naming none, every crew
+    # the registry has not assigned, and every crew entry carrying
+    # `all_entities: true` — that last one acts across every entity
+    # instead, so `resolve()` never passes it to
+    # `_resolve_entity_and_products` at all. A crew credential otherwise
+    # (`crew` is not None, `all_entities` is not) takes its crew's entity,
+    # read from the registry per request; a credential naming no crew
+    # takes its own entry's validated `entity` (rules 1 and 2) —
+    # `_resolve_entity_and_products` is where both are resolved.
+    # `library_card` never sets this; `_resolve_card` always passes
+    # `entity=None` — see its own docstring for why §2.7 leaves it
+    # there rather than reading the card row's own `entity` column.
+    entity: str | None = None
+    # None for every credential but `library_card`, which is the one kind
+    # `_resolve_card` ever sets this on, from the card's own row. The work
+    # item the card's slip was checked out for; `app._identify` refuses a
+    # non-GET request whose path names a different one, once, so no write
+    # route under `/items/{item_id}` has to carry that check itself (plan §3).
+    item_id: str | None = None
+    # None for every credential but `library_card`. The `Library-Protocol`
+    # version pinned at redemption (contract §1); nothing compares it today
+    # (plan's "Considered and not added" — `protocol.SUPPORTED` is `(1,)`, so
+    # no request can reach a mismatch), but the column and this field exist so
+    # the first version 2 has something to compare against.
+    protocol_version: int | None = None
 
     @property
     def caps(self) -> frozenset[str]:
@@ -920,7 +1243,28 @@ def _entry_capabilities(meta: dict, kind: str, label: str
     for the identical reason (`ROLE_CAPS["orchestrator"]`'s own comment,
     CQ·242): the github-capture poller must not gain the ability to add a
     row to the project registry by an entry naming the capability directly.
+
+    `registry.scope` is refused in `grants` for any `kind` but
+    `scope_operator`, the same shape once more (`ROLE_CAPS["scope_operator"]`'s
+    own comment, platform/decisions/0107): naming it directly must not hand
+    an ordinary `agent` or `system` credential the operator-reserved act of
+    changing a crew's read scope.
+
+    **A `reader` ENTRY MAY NOT CARRY `grants` AT ALL** (library epic E46).
+    `ROLE_CAPS["reader"]` is a fixed, literal four-capability set; the point
+    of refusing `grants` outright, rather than only refusing the names a
+    reader must not reach the way `roster.write`/`registry.write` are
+    refused above, is that no later capability — however harmless it looks
+    on its own — can be added to a reader by editing a token file alone.
+    Checked before the field's shape, so a `grants` value that is not even a
+    list is refused for this reason on a `reader` entry rather than the
+    generic shape error below. `withholds` is unaffected: a reader entry may
+    still withhold one of its own four, the same as any other kind.
     """
+    if kind == "reader" and meta.get("grants"):
+        raise _BadEntry(f"entry {label}: kind 'reader' may not carry "
+                        f"'grants'; its four capabilities are the whole of "
+                        f"its reach")
     known = _known_capabilities()
     out = []
     for field_name in ("grants", "withholds"):
@@ -942,6 +1286,11 @@ def _entry_capabilities(meta: dict, kind: str, label: str
                 raise _BadEntry(f"entry {label}: kind {kind!r} may not name "
                                 f"role-only capability {cap!r}; only an orchestrator "
                                 f"may name it in grants")
+            if (field_name == "grants" and cap == "registry.scope"
+                    and kind != "scope_operator"):
+                raise _BadEntry(f"entry {label}: kind {kind!r} may not name "
+                                f"role-only capability {cap!r}; only a "
+                                f"scope_operator may name it in grants")
         out.append(frozenset(raw))
     return out[0], out[1]
 
@@ -1053,6 +1402,191 @@ def _entry_crew(meta: dict, kind: str, label: str) -> str | None:
             f"digits and hyphens, at most {store.MAX_IDENT} characters; "
             f"got {raw!r}")
     return raw
+
+
+def _entry_entity(meta: dict, label: str) -> str | None:
+    """The entry's own `entity`, `None` when absent, or `_BadEntry` (§2.7
+    rule 2). Settable on either file — an agents-file entry naming no
+    `crew`, or an approved-client entry — under the same rules; `main()`
+    carries no restriction by kind the way `_entry_profile`/`_entry_crew`
+    do for a client entry.
+
+    Refused: `'entity'` named alongside `'crew'` — rule 1 says a crew
+    credential's entity comes from its crew, so an entry naming both would
+    let the two disagree; a value that is not a non-empty string; and a
+    value the install's own list, read fresh on every call, does not name.
+    The install's list being unreadable right now is treated the same way
+    as an unlisted value — there is then no list to check it against.
+
+    **The same "entry alone" failure a malformed `holds_reserved` already
+    has**: fatal to the whole store when this entry is an approved
+    client's (`_client_tokens()`'s own validation loop), refusing only this
+    one entry on the agents file (`resolve()`'s per-entry `except
+    _BadEntry`) — whichever of the two calls this.
+    """
+    if "entity" not in meta:
+        return None
+    if "crew" in meta:
+        raise _BadEntry(
+            f"entry {label}: 'entity' and 'crew' may not both be named; a "
+            f"crew credential's entity comes from its crew")
+    raw = meta["entity"]
+    if not isinstance(raw, str) or not raw.strip():
+        raise _BadEntry(f"entry {label}: 'entity' must be a non-empty string")
+    import project_registry  # local: project_registry imports identity
+    try:
+        entities = project_registry.install_entities()
+    except project_registry.InstallEntitiesUnavailable as exc:
+        raise _BadEntry(
+            f"entry {label}: the install's entity list cannot be read, so "
+            f"'entity' {raw!r} cannot be validated — {exc}") from None
+    if raw not in entities:
+        raise _BadEntry(
+            f"entry {label}: 'entity' {raw!r} is not one of the install's "
+            f"entities")
+    return raw
+
+
+def _entry_all_entities(meta: dict, label: str) -> bool:
+    """Whether this entry carries `all_entities: true` — a crew credential
+    that acts across every entity rather than being narrowed to one
+    (§2.7) — `False` when the field is absent, or `_BadEntry`.
+
+    **An agents-file field, the same way `crew` is** — never checked
+    against `kind` here, because the one condition below that requires
+    `crew` already refuses it on a client entry, which can never name
+    `crew` at all (`_entry_crew`'s own kind check).
+
+    Refused: a value that is not exactly `True` (`False`, `1` and
+    `"true"` all refuse — the shape `_entry_crew`/`_entry_entity` already
+    refuse a close-but-wrong value with); an entry naming no `crew` — a
+    credential acting across every entity still names which crew took it,
+    the same as any other crew credential; and an entry that also names
+    `entity` — a credential cannot claim both one entity and every
+    entity.
+    """
+    if "all_entities" not in meta:
+        return False
+    if meta["all_entities"] is not True:
+        raise _BadEntry(
+            f"entry {label}: 'all_entities' must be exactly `true`; got "
+            f"{meta['all_entities']!r}")
+    if "crew" not in meta:
+        raise _BadEntry(
+            f"entry {label}: 'all_entities' may not be named without "
+            f"'crew'")
+    if "entity" in meta:
+        raise _BadEntry(
+            f"entry {label}: 'all_entities' and 'entity' may not both be "
+            f"named")
+    return True
+
+
+class _RegistryReadFailed(Exception):
+    """`_read_registry_document` could not read back a document that
+    positively describes the registry's crews: no vault database at
+    `store.DB_PATH`, a locked or otherwise unreadable database, no
+    `project_registry` table, or the table holds no rows. Every one of
+    those tells the caller nothing about whether a given crew is
+    assigned — it is not the registry answering "unassigned", it is the
+    registry not having answered at all — so `_resolve_entity_and_products`
+    fails the crew path (§2.7 rule 1) closed on every one of them rather
+    than reading any as "no entity"."""
+
+
+def _read_registry_document() -> dict:
+    """The whole project registry, read fresh on this call alone — no cache
+    outlives the request, the same uncached shape `_resolve_card` reads
+    `library_cards` with.
+
+    Raises `_RegistryReadFailed` on anything short of a document that
+    actually names the install's crews: no vault database file
+    (`store.connect`'s own `FileNotFoundError`), a locked or otherwise
+    unreadable database, no `project_registry` table, or the table holding
+    no rows. None of those is read as "this crew has no entity" — only a
+    document that was actually read, and holds no row for a given crew's
+    slug, or holds that row with `entity` null, says that (the caller's
+    job, in `_resolve_entity_and_products`)."""
+    import project_registry  # local: project_registry imports identity
+    try:
+        conn = store.connect()
+    except (FileNotFoundError, store.MisconfiguredDatabase, OSError,
+            sqlite3.Error) as exc:
+        raise _RegistryReadFailed(str(exc)) from exc
+    try:
+        document = project_registry.registry_document(conn)
+    except sqlite3.Error as exc:
+        raise _RegistryReadFailed(str(exc)) from exc
+    finally:
+        conn.close()
+    if document is None:
+        raise _RegistryReadFailed("the project registry has no rows")
+    return document
+
+
+def _resolve_entity_and_products(
+        crew: str | None, entity_entry: str | None, products: frozenset[str]
+) -> tuple[str | None, frozenset[str]]:
+    """§2.7's entity resolution and narrowing, in one place since both read
+    the same registry document. A credential whose entry carries `crew`
+    takes that crew's entity (rule 1, read from the registry fresh here); one
+    with no `crew` takes its own already-validated `entity_entry` (rule 2);
+    otherwise `None` (rule 3) — and `_entry_entity` already refuses an entry
+    naming both, so `crew` and `entity_entry` are never both non-None here.
+
+    With no entity, `products` is returned unchanged. With one, it narrows
+    to the entity's own names (`project_registry.narrow_products`).
+
+    **Rule 1 refuses rather than guesses whenever the registry cannot
+    positively say what this crew's entity is.** That is every
+    `_RegistryReadFailed` (no vault, no table, no rows, an unreadable
+    database), on a document that was read, no entry matching this crew
+    (`project_registry.find_crew_entry`, by `crew` field or, failing
+    that, by slug) — the registry answered, but not about this crew,
+    which is a fact `_resolve_entity_and_products` cannot tell apart from
+    "has not answered" from the outside — and two entries matching it
+    (`project_registry.AmbiguousCrew`), where picking one would silently
+    resolve to the wrong crew's entity. All three raise `_BadEntry`,
+    refusing the one credential, the same answer `_entry_entity` already
+    gives a crew-less entry whose install list cannot be read. Only an
+    entry that was found, carrying `entity` null, is unassigned rather
+    than refused — the registry answered this crew by name, and the
+    answer is "no entity". Rule 2 needs no equivalent change on a read
+    failure: it already narrows to the empty set, since `narrow_products`
+    with no document owns no names, and narrowing to nothing is never a
+    wider scope than the entry's own list."""
+    if crew is None and entity_entry is None:
+        return None, products
+    import project_registry  # local: project_registry imports identity
+    if crew is not None:
+        try:
+            document = _read_registry_document()
+        except _RegistryReadFailed as exc:
+            raise _BadEntry(
+                f"crew {crew!r}: the project registry could not be read, "
+                f"so its entity cannot be resolved — {exc}") from None
+        try:
+            entry = project_registry.find_crew_entry(document, crew)
+        except project_registry.AmbiguousCrew as exc:
+            raise _BadEntry(
+                f"crew {crew!r}: {exc}, so its entity cannot be "
+                f"resolved") from None
+        if entry is None:
+            raise _BadEntry(
+                f"crew {crew!r}: the project registry holds no row for "
+                f"this crew, so its entity cannot be resolved")
+        entity = entry.get("entity")
+        entity = entity if isinstance(entity, str) else None
+        if entity is None:
+            return None, products
+        return entity, project_registry.narrow_products(
+            products, entity, document)
+    try:
+        document = _read_registry_document()
+    except _RegistryReadFailed:
+        document = None
+    return entity_entry, project_registry.narrow_products(
+        products, entity_entry, document)
 
 
 def describe_credentials() -> str:
@@ -1220,6 +1754,13 @@ def _client_tokens() -> dict:
                 _entry_holds_reserved(meta, "approved_client", label, withholds)
                 _entry_profile(meta, "approved_client", label)
                 _entry_crew(meta, "approved_client", label)
+                # Before `_entry_entity`: an entry naming `all_entities`,
+                # `crew` and `entity` together is this validator's own
+                # "both named" refusal, not `_entry_entity`'s plain
+                # crew+entity one — `resolve()`'s agent-file branch relies
+                # on the same ordering.
+                _entry_all_entities(meta, label)
+                _entry_entity(meta, label)
             except _BadEntry as exc:
                 raise CredentialStoreError(str(exc))
     return loaded
@@ -1300,8 +1841,140 @@ def _safe_products(raw) -> frozenset[str]:
     return frozenset(p for p in raw if isinstance(p, str))
 
 
-def resolve(authorization: str | None) -> Identity | None:
+def _resolve_card(token: str, machine: str | None) -> Identity | None:
+    """A presented card secret to a `library_card` `Identity`, or `None`.
+
+    **Refuses on `machine is None` before touching the database** — a card
+    is accepted on the mutual-TLS listener only, from the machine that
+    redeemed it (plan §2), and the plain listener resolves no machine at
+    all, so there is nothing here to compare and nothing to look up for.
+
+    **Reads `library_cards` fresh, on its own `store.connect()`, the same
+    uncached shape `credential_binding._bound_machine` uses** — a revoked
+    or rebound card must be refused on its very next request, and a cache
+    would serve the card's state as of whenever it was last loaded rather
+    than as of this request.
+
+    Looked up by `secret_sha256`, the unique index on the hash of the
+    presented secret — never by `card_id`, which is a wire-visible
+    identifier served in `card_dict` and cannot double as the bearer value
+    (plan §1). A card is accepted only when its row exists, its `state`
+    reads exactly `active`, and its `bound_machine` equals `machine`;
+    anything else — no row, `revoked`, a different machine — returns `None`
+    and `_identify` answers the one 401 every unresolvable credential gets.
+
+    **Fails closed on a database the lookup itself cannot complete**,
+    matching `_bound_machine`'s own two catches: a missing or misconfigured
+    vault, and a locked or corrupt one once connected — neither admits a
+    card on the strength of never having looked.
+
+    **`reference.read` is withheld when the slip carried no profile.** An
+    identity with `profile is None` reads the whole Reference Room to every
+    other caller of `_bound_scope_clause` (no profile means no ceiling to
+    apply), which is the wrong default for a card with nothing to scope
+    to — so a card minted from a profile-less slip keeps the capability out
+    of its resolved set entirely, rather than reaching an unscoped read
+    through the "no binding" default every other credential relies on.
+
+    **This resolved `Identity` still carries `entity=None`, even though the
+    card's own row now carries an entity (contract §2.7, CQ·265).** §2.7
+    names exactly two readers for that stored value — redemption's own
+    check and the Bosun's read of the row — and says a card's product
+    scope is already its one product, so an entity "adds no narrowing to a
+    card". It says nothing about what a request this card itself
+    authenticates should see, and nothing today reads `ident.entity` on a
+    `library_card` identity, so this stays `None` rather than guessing at
+    an unspecified case.
+    """
+    if machine is None:
+        return None
+    try:
+        conn = store.connect()
+    except (store.MisconfiguredDatabase, OSError, sqlite3.Error):
+        return None
+    try:
+        row = conn.execute(
+            "SELECT * FROM library_cards WHERE secret_sha256 = ?",
+            (credential_binding.sha256_token(token),)).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    if row["state"] != library_cards.STATE_ACTIVE:
+        return None
+    if row["bound_machine"] != machine:
+        return None
+    withholds = (frozenset() if row["profile"] is not None
+                else frozenset({"reference.read"}))
+    return Identity(actor=row["actor"], kind="library_card",
+                    products=frozenset({row["product"]}), withholds=withholds,
+                    profile=row["profile"], crew=row["crew"],
+                    item_id=row["item_id"],
+                    protocol_version=row["protocol_version"],
+                    # See the docstring above: §2.7 does not settle this.
+                    entity=None)
+
+
+# **A HASHED KEY, `mint_credential.py --hashed`'s shape.** A plain key in
+# either token file is the bearer token itself; this is the one exception,
+# and it is recognised by shape alone — 64 lowercase hex digits after the
+# `sha256:` prefix, SHA-256's own digest length, so a key of any other
+# length or case never matches this pattern and is read as a plain token
+# instead.
+HASHED_KEY_RE = re.compile(r"\Asha256:[0-9a-f]{64}\Z")
+
+
+def _match_entry(tokens: dict, token: str) -> dict | None:
+    """Look up `token` against `tokens`: a plain key equal to the token (the
+    fast, exact-match path every credential has always resolved through), or
+    a `sha256:<hex>` key whose digest equals the presented token's own
+    SHA-256 hex digest.
+
+    **A presented value shaped like a hashed key never takes the exact-match
+    path, on purpose.** `mint_credential.py --hashed` writes the entry under
+    its digest so the tokens file alone — readable by whoever can read that
+    file, which is more processes than hold the `--out` plaintext — is not a
+    usable credential. If the exact-match path ran first unconditionally, it
+    would authenticate anyone who presents the digest KEY itself as a bearer
+    token, with no need to ever have held the real secret, which erases the
+    whole point of hashing it. A hashed key can therefore only be reached
+    through the digest comparison below, which requires the presented value's
+    own SHA-256 to equal it — true only for the genuine secret, vanishingly
+    improbable for anything else, including the key string itself.
+
+    **The digest comparison uses `hmac.compare_digest`, not `==` or dict
+    lookup**, so confirming a match takes the same time whether the token is
+    wildly wrong or differs from the right one in its last byte. A direct
+    `tokens.get(digest_key)` would do the same lookup through dict hashing
+    and `str.__eq__`, neither of which this module treats as timing-safe
+    anywhere else a secret is compared (`_bound_machine`, `_resolve_card`).
+
+    Plain keys resolve exactly as before this existed — this is additive,
+    never a second chance for a token that already matched nothing."""
+    if not HASHED_KEY_RE.match(token):
+        meta = tokens.get(token)
+        if meta is not None:
+            return meta
+    digest_key = "sha256:" + credential_binding.sha256_token(token)
+    for key, entry in tokens.items():
+        if (isinstance(key, str) and HASHED_KEY_RE.match(key)
+                and hmac.compare_digest(key, digest_key)):
+            return entry
+    return None
+
+
+def resolve(authorization: str | None, *, machine: str | None = None) -> Identity | None:
     """A bearer token to an identity, or None when it does not authenticate.
+
+    **A token with the `card.` prefix never reaches either file**: it goes
+    straight to `_resolve_card`, which is the only way a `library_card`
+    identity is ever produced (library/specs/library-card-credential-and-
+    revocation-plan §2). `machine` is the caller's job to have already
+    resolved from the connection's peer certificate — `app._identify` is the
+    one caller that does, and only for a card-shaped token, since every other
+    path has no use for it and resolving it costs a certificate read.
 
     **The client file is consulted first, and a token present in both files
     resolves as `approved_client`.** The alternative ordering would silently
@@ -1322,25 +1995,31 @@ def resolve(authorization: str | None) -> Identity | None:
     if not authorization or not authorization.startswith("Bearer "):
         return None
     token = authorization[len("Bearer "):].strip()
+    if token.startswith(credential_binding.CARD_PREFIX):
+        return _resolve_card(token, machine)
     # **THE ENTRY'S SHAPE, NOT ONLY ITS FIELDS** (security-reviewer, PR #49
     # round 3). `{"tok": "oops"}` is valid JSON; a truthy non-dict passes the
     # old `if client_meta:` and then raises `AttributeError` on `.get`, which is
     # a 500 where a malformed credential should be a 401. Guarding the fields
     # inside an entry does nothing if the entry is not a mapping at all.
-    client_meta = _client_tokens().get(token)
+    client_meta = _match_entry(_client_tokens(), token)
     if isinstance(client_meta, dict) and client_meta:
         # Already validated by `_client_tokens()` above, so this cannot raise
         # `_BadEntry`; a failure to resolve THIS file never reaches here.
         label = _entry_label(token, client_meta)
         grants, withholds = _entry_capabilities(
             client_meta, "approved_client", label)
+        raw_products = _safe_products(client_meta.get("products", []))
+        entity, products = _resolve_entity_and_products(
+            None, _entry_entity(client_meta, label), raw_products)
         return Identity(actor=_safe_actor(client_meta.get("name", "unknown")),
-                        kind="approved_client",
-                        products=_safe_products(client_meta.get("products", [])),
+                        kind="approved_client", products=products,
+                        entry_products=raw_products,
                         grants=grants, withholds=withholds,
                         holds_reserved=_entry_holds_reserved(
-                            client_meta, "approved_client", label, withholds))
-    meta = _tokens().get(token)
+                            client_meta, "approved_client", label, withholds),
+                        entity=entity)
+    meta = _match_entry(_tokens(), token)
     if not isinstance(meta, dict) or not meta:
         # A non-dict entry is a malformed credential, and a malformed credential
         # authenticates nobody — the same answer an absent one already gets.
@@ -1388,13 +2067,36 @@ def resolve(authorization: str | None) -> Identity | None:
         profile = _entry_profile(meta, kind, label)
         # Same reasoning as `profile` immediately above, for `crew`.
         crew = _entry_crew(meta, kind, label)
+        # Before `_entry_entity`: an entry naming `all_entities`, `crew`
+        # and `entity` together is this validator's own "both named"
+        # refusal, not `_entry_entity`'s plain crew+entity one.
+        # `_entry_all_entities` also refuses one naming `all_entities`
+        # without `crew`.
+        all_entities = _entry_all_entities(meta, label)
+        # `_entry_all_entities` already refuses `all_entities` alongside
+        # `entity`, so `entity` is never read for one — nothing left for
+        # `_entry_entity` to refuse or validate on this entry.
+        entity_entry = None if all_entities else _entry_entity(meta, label)
+        raw_products = _safe_products(meta.get("products", []))
+        if all_entities:
+            # §2.7: no entity, no narrowing, and no registry row needed —
+            # `crew` is already set above, from this entry.
+            entity, products = None, raw_products
+        else:
+            # A registry read failure for a crew credential raises
+            # `_BadEntry` here too (§2.7 rule 1, `_resolve_entity_and_
+            # products`'s own docstring) — caught below, refusing this one
+            # credential rather than falling back to its un-narrowed
+            # `raw_products`.
+            entity, products = _resolve_entity_and_products(
+                crew, entity_entry, raw_products)
     except _BadEntry as exc:
         _log(f"REFUSED a credential in {TOKENS}: {exc}")
         return None
     return Identity(actor=_safe_actor(meta.get("name", "unknown")), kind=kind,
-                    products=_safe_products(meta.get("products", [])),
+                    products=products, entry_products=raw_products,
                     grants=grants, withholds=withholds, profile=profile,
-                    crew=crew)
+                    crew=crew, entity=entity)
 
 
 def authorized(ident: Identity, capability: str) -> bool:

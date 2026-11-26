@@ -1,8 +1,8 @@
 """`com.convivy.library.deploy-watch.plist` — CQ·94
 (issue_01M1G7G14FMD7M30ZFQK9YZVST). Unlike every sibling plist this repo
-ships (ci-result-fetch, cold-tier, cert-expiry-check — all deploy-pinned,
-ADR-0059 rule 1), this one is CHECKOUT-pinned: its own job is comparing the
-checkout's `origin/main` against the deploy area and, when they differ,
+ships (ci-result-fetch, cold-tier, cert-expiry-check, discard-sweep — all
+deploy-pinned, ADR-0059 rule 1), this one is CHECKOUT-pinned: its own job is
+comparing the checkout's `origin/main` against the deploy area and, when they differ,
 running the checkout's own `bin/library-install`, which needs a real `.git`
 to fetch and compare against. `bin/library-deploy-watch`'s own module
 docstring gives the reason, mirroring `convivy-orient/deploy_watch.py`'s
@@ -25,10 +25,13 @@ FIXED_HOME = "/srv/fixture-home"
 
 
 def _rendered(path: Path = PLIST) -> dict:
+    # 60s, not 10s: see test_cert_expiry_check_plist.py's own _rendered for
+    # why — this exact call, on the exact same contention, is what timed out
+    # in CI run 42414818914.
     result = subprocess.run(
         [str(INSTALLER), "--internal-render-plist", str(path)],
         env={**os.environ, "HOME": FIXED_HOME},
-        capture_output=True, timeout=10, check=True)
+        capture_output=True, timeout=60, check=True)
     return plistlib.loads(result.stdout)
 
 

@@ -29,9 +29,18 @@ HEADER = "Library-Protocol"
 SUPPORTED = (1,)
 CURRENT = SUPPORTED[-1]
 
+# The highest minor each major version in `SUPPORTED` serves, keyed by that
+# major version. A minor adds request parameters that change which rows an
+# existing route returns; it never changes the answer to a request that does
+# not use them (contract §1). `MINOR[1] = 4` means this build serves `1.4` —
+# a bare `1` is always `1.0`, since a client that never asks for a minor
+# feature must see exactly what it always has.
+MINOR = {1: 4}
 
-def negotiate(raw: str | None) -> tuple[int | None, dict | None]:
-    """The requested version, or a refusal body naming what this build serves.
+
+def negotiate(raw: str | None) -> tuple[int | None, int | None, dict | None]:
+    """The requested (major, minor), or `(None, None, refusal)` naming what
+    this build serves.
 
     REQUIRED RATHER THAN DEFAULTED, and that is the whole point of building this
     first. Defaulting a missing header to `CURRENT` would let a client ship with
@@ -39,31 +48,40 @@ def negotiate(raw: str | None) -> tuple[int | None, dict | None]:
     which is precisely the unversioned generation ADR-0021 exists to prevent. The
     cost is one header on every request; the alternative is a coordinated upgrade
     across every machine.
+
+    `raw` is `MAJOR` or `MAJOR.MINOR`. A bare major negotiates minor 0, so
+    `Library-Protocol: 1` and `1.0` are the same request.
     """
     if raw is None or not raw.strip():
-        return None, {
+        return None, None, {
             "error": f"every request must carry the {HEADER} header",
             "supported": list(SUPPORTED),
             "hint": f"send {HEADER}: {CURRENT}. It is required rather than "
                     f"defaulted, so that a client cannot ship unversioned and "
                     f"discover it on the day a second version exists.",
         }
+    raw = raw.strip()
+    major_part, sep, minor_part = raw.partition(".")
     try:
-        version = int(raw.strip())
+        major = int(major_part)
+        minor = int(minor_part) if sep else 0
     except ValueError:
-        return None, {
-            "error": f"{HEADER} must be an integer, got {raw.strip()!r}",
+        return None, None, {
+            "error": f"{HEADER} must be an integer or MAJOR.MINOR, got {raw!r}",
             "supported": list(SUPPORTED),
         }
-    if version not in SUPPORTED:
+    served_minor = MINOR.get(major, 0)
+    if major not in SUPPORTED or minor < 0 or minor > served_minor:
         # NAMES WHAT IT CAN SERVE, which is the behaviour every other hard
         # refusal in the platform has. A bare "unsupported" leaves the client
         # guessing between downgrade and upgrade.
-        return None, {
-            "error": f"this Library cannot serve protocol version {version}",
+        return None, None, {
+            "error": f"this Library cannot serve protocol version {raw}",
             "supported": list(SUPPORTED),
-            "hint": ("downgrade to a version in `supported`, or upgrade the "
-                     "Library — the two halves are deployed separately and are "
-                     "expected to drift (ADR-0021)"),
+            "minor": {str(m): n for m, n in MINOR.items()},
+            "hint": ("downgrade to a major in `supported`, at a minor no "
+                     "higher than the one `minor` names for it, or upgrade "
+                     "the Library — the two halves are deployed separately "
+                     "and are expected to drift (ADR-0021)"),
         }
-    return version, None
+    return major, minor, None

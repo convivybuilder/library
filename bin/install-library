@@ -328,16 +328,20 @@ if [ "${1:-}" = "--internal-launchctl-env-pairs" ]; then
 fi
 
 # Not part of the public interface either (usage() does not list it) — lets
-# an operator render one of the three plists this script never installs
-# itself (cold-tier, cert-expiry-check, deploy-watch — each
+# an operator render one of the four plists this script never installs
+# itself (cold-tier, cert-expiry-check, discard-sweep, deploy-watch — each
 # one's header points here) before copying it to ~/Library/LaunchAgents by
 # hand, and lets tests exercise the real renderer directly rather than a
-# reimplementation of it. From the deploy area, for one of the first two
+# reimplementation of it. From the deploy area, for one of the first three
 # (deploy-pinned, so the deploy area's own copy is the one that matters):
 #
 #   bin/install-library --internal-render-plist \
 #     launchd/com.convivy.library.cold-tier.plist \
 #     > ~/Library/LaunchAgents/com.convivy.library.cold-tier.plist
+#
+#   bin/install-library --internal-render-plist \
+#     launchd/com.convivy.library.discard-sweep.plist \
+#     > ~/Library/LaunchAgents/com.convivy.library.discard-sweep.plist
 #
 # deploy-watch is CHECKOUT-pinned instead (its own header says why), so
 # render it from the checkout rather than the deploy area:
@@ -414,11 +418,16 @@ usage: install-library [--ref=<git-ref>] [--repo=<path>]
                        whenever the vault's alembic revision is behind the
                        tree's, same as before this installer could migrate
                        at all.
-  --python=<path>     Interpreter to build the staged venv with, instead of
-                       the hardcoded macOS/Homebrew search below. Selects
-                       only which interpreter BUILDS the venv — the staged
-                       build still has to pass serve.sh's own ownership walk
-                       (rule 4) before it can go live, unchanged by this.
+  --python=<path>     Interpreter to build the staged venv, and the
+                       migration step's own scratch venv (if one is
+                       needed), with — instead of the hardcoded
+                       macOS/Homebrew search below. The staged venv still
+                       has to pass serve.sh's own ownership walk (rule 4)
+                       before it can go live. The migration's venv runs
+                       against the live vault before that walk ever runs,
+                       so a migration refuses outright unless this
+                       interpreter itself first passes serve.sh's
+                       ownership walk.
 EOF
   exit 2
 }
@@ -463,6 +472,21 @@ CURRENT_USER="$(id -un)"
 # switch — the same shape INSTALL_LIBRARY_LAUNCHCTL already gives this
 # file's own launchd calls.
 SWITCH_USER_CMD="${INSTALL_LIBRARY_SWITCH_USER_CMD:-sudo}"
+
+# Builder is moving every checkout's origin from ssh to https, and the
+# machine's own GitHub ssh key is going away once that lands — this machine then has
+# no ambient credential a bare `git fetch` against a github.com origin can
+# use (no ssh key, no `gh auth login`). `agentctl git -R <owner>/<repo>
+# <git args>` mints a short-lived, read-only GitHub App token scoped to one
+# repository and runs the git call under it, so every fetch below stops
+# depending on either. Found by an absolute path under this user's own
+# ~/.local/bin, since launchd's own PATH is minimal —
+# INSTALL_LIBRARY_TEST_AGENTCTL is a test-only override, never set in a
+# human run. A deliberate copy of bin/library-install's and bin/library-
+# deploy-watch's own identical constant and functions below, not a shared
+# one — same reasoning as _plist_env_value above: the three scripts are
+# independent on purpose.
+AGENTCTL="${INSTALL_LIBRARY_TEST_AGENTCTL:-$HOME/.local/bin/agentctl}"
 
 say() { printf '\033[1;34m▸\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!\033[0m %s\n' "$*" >&2; }
@@ -1053,6 +1077,50 @@ _stash_hint_on_fetch_failure() {
   fi
 }
 
+# Prints "owner/repo" and returns 0 when $1 is a github.com remote URL
+# (https or the git@ scp form) naming exactly one owner and one
+# repo; prints nothing and returns 1 for anything else — a different host,
+# a local path, or the file:// URL every test fixture's own "origin" uses,
+# which must keep fetching through plain git. A deliberate copy of
+# bin/library-install's and bin/library-deploy-watch's own function of the
+# same purpose, not a shared one — see AGENTCTL's own comment above.
+_github_owner_repo() {
+  case "$1" in
+    https://github.com/*) rest="${1#https://github.com/}" ;;
+    git@github.com:*) rest="${1#git@github.com:}" ;;
+    *) return 1 ;;
+  esac
+  rest="${rest%/}"
+  rest="${rest%.git}"
+  case "$rest" in
+    */*/*|'') return 1 ;;
+  esac
+  case "$rest" in
+    */*) ;;
+    *) return 1 ;;
+  esac
+  printf '%s\n' "$rest"
+}
+
+# Fetches $2 (a refspec, e.g. "+refs/heads/main:refs/remotes/origin/main")
+# from $1's own "origin" through agentctl's minted read token when origin
+# resolves to a github.com repository, or plain `git fetch` otherwise.
+# Never falls back to an ambient credential on a failed mint or a missing
+# $AGENTCTL: both fail this fetch exactly as a failed fetch fails today,
+# through the same nonzero exit every caller already checks. `agentctl git`
+# takes git's own arguments after the slug and refuses `-C` ("unrecognized
+# arguments: -C", checked 2026-11-23), so it runs from inside $1 in a
+# subshell, which leaves this script's own working directory alone.
+_fetch_origin() {
+  origin_url="$(git -C "$1" remote get-url origin 2>/dev/null)" || origin_url=""
+  owner_repo="$(_github_owner_repo "$origin_url")" || owner_repo=""
+  if [ -n "$owner_repo" ]; then
+    ( cd "$1" && "$AGENTCTL" git -R "$owner_repo" fetch --quiet origin "$2" )
+  else
+    git -C "$1" fetch --quiet origin "$2"
+  fi
+}
+
 # --- --status: answer "what commit is this service serving", per ADR-0059's
 # closing requirement, and exit. No install side effects. -------------------
 if [ "$STATUS_ONLY" -eq 1 ]; then
@@ -1105,7 +1173,7 @@ if [ "$STATUS_ONLY" -eq 1 ]; then
     if git -C "$REPO" show-ref --verify --quiet refs/heads/main; then
       LOCAL_MAIN="$(git -C "$REPO" rev-parse refs/heads/main)"
       if git -C "$REPO" remote get-url origin >/dev/null 2>&1; then
-        if git -C "$REPO" fetch --quiet origin "+refs/heads/main:refs/remotes/origin/main" 2>/dev/null; then
+        if _fetch_origin "$REPO" "+refs/heads/main:refs/remotes/origin/main" 2>/dev/null; then
           ORIGIN_MAIN="$(git -C "$REPO" rev-parse refs/remotes/origin/main 2>/dev/null || true)"
           if [ -n "$ORIGIN_MAIN" ]; then
             if [ "$LOCAL_MAIN" = "$ORIGIN_MAIN" ]; then
@@ -1265,7 +1333,7 @@ case "$FULL_REF" in
     if [ "$PULLING" -eq 1 ]; then
       _assess_checkout "$BRANCH"
     fi
-    git -C "$REPO" fetch --quiet origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" || {
+    _fetch_origin "$REPO" "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" || {
       echo "install-library: could not fetch origin to verify local branch '$BRANCH' is current" >&2
       _stash_hint_on_fetch_failure
       exit 1
@@ -1301,7 +1369,7 @@ case "$FULL_REF" in
       echo "  pass a full commit sha (never a branch name) to deploy without this check." >&2
       exit 1
     fi
-    git -C "$REPO" fetch --quiet origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" || {
+    _fetch_origin "$REPO" "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" || {
       echo "install-library: could not fetch origin to refresh '$REF'" >&2
       _stash_hint_on_fetch_failure
       exit 1
@@ -1382,6 +1450,150 @@ fi
 # "Determine the tree's head from the alembic scripts in the commit being
 # installed") — the same principle as the code staged below, in a scratch
 # directory removed right after this check reads it.
+
+# --- find a real interpreter, never one a poisoned PATH could hand back ----
+# Found here, ahead of the migration check below, rather than only ahead of
+# the staged build further down (where this search used to sit): the
+# migration step now builds its own scratch interpreter from $SHA's
+# requirements.lock with this same $PYTHON_BIN (CQ-287), so it has to be
+# known before that runs.
+#
+# A checkout's own .venv/bin can sit ahead of the system paths on PATH (true
+# of the shell that built this script), so `command -v python3.11` is tried
+# LAST, after the well-known absolute locations, and only as a fallback.
+#
+# --python=<path> skips this search entirely and takes the given interpreter
+# on faith to BUILD both venvs with. The staged build still has to pass the
+# deployed serve.sh's own ownership walk via `--check` before the swap (rule
+# 4), so an untrusted --python cannot reach a live swap through it — it can
+# only fail its own staged build's preflight. The migration's venv is
+# different: it runs against the LIVE vault before that `--check` ever runs,
+# so when a migration is actually pending, this override is vetted up front
+# against serve.sh's own `--walk` instead (see the migration step below;
+# security review, PR #396 round 1). Every production invocation omits
+# --python and gets the exact same hardcoded-path search as before, on both
+# counts.
+if [ -n "$PYTHON_OVERRIDE" ]; then
+  [ -x "$PYTHON_OVERRIDE" ] || {
+    echo "install-library: --python=$PYTHON_OVERRIDE is not an executable file" >&2
+    exit 1
+  }
+  PYTHON_BIN="$PYTHON_OVERRIDE"
+else
+  PYTHON_BIN=""
+  for cand in \
+      /opt/homebrew/bin/python3.11 \
+      /usr/local/bin/python3.11 \
+      /usr/bin/python3.11
+  do
+    if [ -x "$cand" ]; then PYTHON_BIN="$cand"; break; fi
+  done
+  if [ -z "$PYTHON_BIN" ]; then
+    PYTHON_BIN="$(command -v python3.11 2>/dev/null || true)"
+  fi
+  [ -n "$PYTHON_BIN" ] || {
+    echo "install-library: python3.11 not found (checked /opt/homebrew/bin," >&2
+    echo "  /usr/local/bin, /usr/bin, and PATH)" >&2
+    exit 1
+  }
+fi
+
+say "Installing the Library from $REF ($SHA) in $REPO, using $PYTHON_BIN"
+
+# Builds a venv at $1 from the requirements.lock at $2, under $PYTHON_BIN,
+# with the same hash-pinned, index-confined pip install the staged
+# release's own venv (below) and _MIGRATE_VENV_SH's inline equivalent
+# (above, CQ-287) both need, carrying the pip flags in one place rather
+# than two. pip's own wheel/HTTP cache is kept out of $HOME (rule 3's
+# principle, that nothing outside the deploy area and LaunchAgents gets
+# written under $HOME) by confining it to a scratch directory beside the
+# venv, for the `python -m venv` call too (its own internal ensurepip
+# shells out to pip before requirements.lock is ever read). That cache is
+# removed once this returns ONLY when the caller checks this function's
+# own return status (an `if ! _build_locked_venv ...; then` disables
+# `set -e` for the whole call, same as the staged call site below relies
+# on); called as a bare statement under `set -eu`, as the staged call
+# site is, a failing `pip install` triggers `errexit` immediately and
+# skips the cleanup below it, leaving the cache behind under $STAGE —
+# harmless there only because a failed install discards the whole
+# $STAGE on the next run regardless (`rm -rf "$STAGE"`, further down).
+_build_locked_venv() {
+  venv_dir="$1"
+  lock_file="$2"
+  build_cache="$(dirname "$venv_dir")/.build-cache"
+  mkdir -p "$build_cache"
+  PIP_CACHE_DIR="$build_cache/pip" XDG_CACHE_HOME="$build_cache/xdg" \
+    "$PYTHON_BIN" -m venv "$venv_dir" &&
+  PIP_CACHE_DIR="$build_cache/pip" XDG_CACHE_HOME="$build_cache/xdg" \
+    "$venv_dir/bin/pip" install --quiet --disable-pip-version-check \
+      --require-hashes --only-binary :all: \
+      -r "$lock_file"
+  status=$?
+  rm -rf "$build_cache"
+  return "$status"
+}
+
+# The migration's own scratch interpreter is built, used and removed
+# entirely by $DB_OWNER — never under $CURRENT_USER's own $TMPDIR, as
+# $ALEMBIC_SCRATCH below is. $TMPDIR on macOS is a per-user, mode-700
+# directory, so a $DB_OWNER that differs from $CURRENT_USER (company/
+# decisions/0025 point 5, the two-/three-account install) could never
+# have traversed into a venv built there, only failed trying — exactly
+# the multi-account install this installer otherwise goes out of its way
+# to support (reviewer + security review, PR #396 round 1). Run through
+# _run_as_db_owner, which already devolves to a direct call with no
+# switch at all on the ordinary, single-account install, so that account
+# builds its own venv under its own $TMPDIR exactly as before. Takes the
+# requirements.lock content on stdin rather than at a path, and prints
+# the venv's own root directory on success: neither account ever has to
+# reach into a scratch directory the OTHER account made.
+#
+# Shaped exactly like _build_locked_venv above (mkdir the build cache,
+# venv then pip under it, remove the cache either way, remove the venv
+# root too on failure, propagate pip's real exit status) because that is
+# the same contract — just run as a single `sh -c` command text, since a
+# shell function cannot be handed to `sudo` or exec'd as another account.
+_MIGRATE_VENV_SH='venv_root="$(mktemp -d "${TMPDIR:-/tmp}/install-library-alembic-venv.XXXXXX")" || exit 1; '
+_MIGRATE_VENV_SH="$_MIGRATE_VENV_SH"'cat > "$venv_root/requirements.lock" || { rm -rf "$venv_root"; exit 1; }; '
+_MIGRATE_VENV_SH="$_MIGRATE_VENV_SH"'build_cache="$venv_root/.build-cache"; mkdir -p "$build_cache" || { rm -rf "$venv_root"; exit 1; }; '
+_MIGRATE_VENV_SH="$_MIGRATE_VENV_SH"'PIP_CACHE_DIR="$build_cache/pip" XDG_CACHE_HOME="$build_cache/xdg" "$1" -m venv "$venv_root/venv" && '
+_MIGRATE_VENV_SH="$_MIGRATE_VENV_SH"'PIP_CACHE_DIR="$build_cache/pip" XDG_CACHE_HOME="$build_cache/xdg" "$venv_root/venv/bin/pip" install --quiet --disable-pip-version-check --require-hashes --only-binary :all: -r "$venv_root/requirements.lock"; '
+_MIGRATE_VENV_SH="$_MIGRATE_VENV_SH"'status=$?; rm -rf "$build_cache"; '
+_MIGRATE_VENV_SH="$_MIGRATE_VENV_SH"'if [ "$status" -ne 0 ]; then rm -rf "$venv_root"; exit "$status"; fi; '
+_MIGRATE_VENV_SH="$_MIGRATE_VENV_SH"'printf "%s\n" "$venv_root"'
+
+# Vets --python against serve.sh's own ownership walk (`--walk PATH`)
+# before the migration step ever builds or runs anything from it
+# (security review, PR #396 round 1): serve.sh's `--check` only gates the
+# STAGED build, further down this file, which this install reaches only
+# after the migration below has already run against the LIVE vault under
+# whatever --python named — an untrusted override used to reach that
+# unchecked. serve.sh's content (read from $SHA, never $REPO's working
+# tree — rule 7) arrives on stdin and is written to its own scratch copy
+# here, run with a real argv0 of its own, rather than read from a path
+# under $ALEMBIC_SCRATCH: that path is under $CURRENT_USER's own $TMPDIR,
+# same reachability problem as the venv above. Run through
+# _run_as_db_owner, so the walk's own owner check (`$ME`) is the account
+# that will actually build and run the interpreter being vetted, not
+# necessarily $CURRENT_USER.
+_MIGRATE_WALK_SH='d="$(mktemp -d "${TMPDIR:-/tmp}/install-library-walk-check.XXXXXX")" || exit 1; '
+_MIGRATE_WALK_SH="$_MIGRATE_WALK_SH"'cat > "$d/serve.sh" || { rm -rf "$d"; exit 1; }; '
+_MIGRATE_WALK_SH="$_MIGRATE_WALK_SH"'chmod +x "$d/serve.sh"; '
+_MIGRATE_WALK_SH="$_MIGRATE_WALK_SH"'"$d/serve.sh" --walk "$1" 2>&1; status=$?; rm -rf "$d"; exit "$status"'
+
+# Set once the migration venv above is built, so this is never empty when
+# it needs removing — never under $CURRENT_USER's own direct `rm -rf`
+# either, since $DB_OWNER (not $CURRENT_USER) owns everything under it on
+# a multi-account install.
+ALEMBIC_VENV_ROOT=""
+_rm_alembic_scratch() {
+  rm -rf "$ALEMBIC_SCRATCH"
+  if [ -n "$ALEMBIC_VENV_ROOT" ]; then
+    _run_as_db_owner rm -rf "$ALEMBIC_VENV_ROOT"
+    ALEMBIC_VENV_ROOT=""
+  fi
+}
+
 if _any_live_unit_exists; then
   ALEMBIC_SCRATCH="${TMPDIR:-/tmp}/install-library-alembic-scratch.$$"
   rm -rf "$ALEMBIC_SCRATCH"
@@ -1399,7 +1611,7 @@ if _any_live_unit_exists; then
   if [ "$MIG_STATE" = "owner_switch_refused" ]; then
     echo "install-library: REFUSING to install $SHA — $MIG_DB_PATH is owned by '$DB_OWNER', and '$CURRENT_USER' cannot switch to it without a password prompt." >&2
     echo "  run this install as '$DB_OWNER', or grant '$CURRENT_USER' passwordless access to it (sudo -n -u $DB_OWNER true succeeding), then retry." >&2
-    rm -rf "$ALEMBIC_SCRATCH"
+    _rm_alembic_scratch
     exit 1
   fi
 
@@ -1414,7 +1626,7 @@ if _any_live_unit_exists; then
   if [ "$MIG_STATE" = "behind" ] && [ "$NO_MIGRATE" -ne 1 ] && [ "$ALLOW_SCHEMA_BEHIND" -ne 1 ]; then
     if ! _pending_migrations "$MIG_DB_REV" "$ALEMBIC_SCRATCH/alembic/versions"; then
       echo "install-library: REFUSING to install $SHA — could not walk the migration chain from $MIG_DB_REV to ${ALEMBIC_HEAD:-unknown} to find the pending revisions." >&2
-      rm -rf "$ALEMBIC_SCRATCH"
+      _rm_alembic_scratch
       exit 1
     fi
     BLOCKED_FILE=""
@@ -1431,14 +1643,59 @@ PENDING_FILES_EOF
     if [ -n "$BLOCKED_FILE" ]; then
       echo "install-library: REFUSING to migrate — $(basename "$BLOCKED_FILE") mentions LIBRARY_AUTO_APPLY without a plain 'LIBRARY_AUTO_APPLY = True' (see alembic/README)." >&2
       echo "  run it by hand before the next install:" >&2
-      echo "    LIBRARY_DB=$MIG_DB_PATH $REPO/.venv/bin/python -m alembic upgrade head" >&2
-      rm -rf "$ALEMBIC_SCRATCH"
+      echo "    venv=\$(mktemp -d) && $PYTHON_BIN -m venv \$venv/venv && git -C $REPO show $SHA:requirements.lock > \$venv/requirements.lock && \$venv/venv/bin/pip install --require-hashes --only-binary :all: -r \$venv/requirements.lock" >&2
+      echo "    LIBRARY_DB=$MIG_DB_PATH \$venv/venv/bin/python -m alembic upgrade head" >&2
+      _rm_alembic_scratch
       exit 1
     fi
 
+    # --python vets against serve.sh's own ownership walk before the
+    # migration below ever builds or runs anything from it (security
+    # review, PR #396 round 1): serve.sh's `--check` further down this
+    # file only gates the STAGED build, which this install reaches only
+    # after this migration has already run against the LIVE vault. Only
+    # checked here, inside the "a migration will actually run" branch —
+    # a non-migrating install with --python is unaffected, same as
+    # before this.
+    if [ -n "$PYTHON_OVERRIDE" ]; then
+      SERVE_SH_AT_SHA="$(git -C "$REPO" show "$SHA:serve.sh" 2>/dev/null)" || {
+        echo "install-library: REFUSING to install $SHA — could not read serve.sh at $SHA (git show) to vet --python=$PYTHON_OVERRIDE before migrating." >&2
+        _rm_alembic_scratch
+        exit 1
+      }
+      if ! WALK_OUT="$(printf '%s\n' "$SERVE_SH_AT_SHA" | _run_as_db_owner sh -c "$_MIGRATE_WALK_SH" sh "$PYTHON_OVERRIDE")"; then
+        echo "install-library: REFUSING to install $SHA — --python=$PYTHON_OVERRIDE is about to build and run the migration's interpreter against the live vault, and serve.sh's own ownership walk refuses it: $WALK_OUT" >&2
+        _rm_alembic_scratch
+        exit 1
+      fi
+    fi
+
+    # Built here, before the backup: a scratch interpreter from $SHA's
+    # requirements.lock (git show, never $REPO's working tree — rule 7) to
+    # run alembic with, rather than the checkout's own unmanaged .venv,
+    # which nothing keeps in step with the lock (CQ-287 — alembic/env.py
+    # imports store, which since the Depository PRs imports cryptography,
+    # and the checkout's .venv has no reason to carry it). Built only in
+    # this branch, so a deploy with no migration pending never pays for
+    # it. Built as $DB_OWNER, in its own scratch root — see
+    # _MIGRATE_VENV_SH above — rather than inside $ALEMBIC_SCRATCH, so
+    # cleanup goes through _rm_alembic_scratch (which removes both) from
+    # here on, never a bare `rm -rf "$ALEMBIC_SCRATCH"`.
+    LOCK_AT_SHA="$(git -C "$REPO" show "$SHA:requirements.lock" 2>/dev/null)" || {
+      echo "install-library: REFUSING to install $SHA — could not read requirements.lock at $SHA (git show) to build the migration's interpreter." >&2
+      _rm_alembic_scratch
+      exit 1
+    }
+    ALEMBIC_VENV_ROOT="$(printf '%s\n' "$LOCK_AT_SHA" | _run_as_db_owner sh -c "$_MIGRATE_VENV_SH" sh "$PYTHON_BIN")" || {
+      echo "install-library: REFUSING to install $SHA — could not build an interpreter from $SHA's requirements.lock to run alembic upgrade head." >&2
+      _rm_alembic_scratch
+      exit 1
+    }
+    ALEMBIC_VENV="$ALEMBIC_VENV_ROOT/venv"
+
     [ -n "$SQLITE_BIN" ] || {
       echo "install-library: sqlite3 not found (checked /usr/bin, /opt/homebrew/bin, /usr/local/bin, and PATH) — cannot back up $MIG_DB_PATH to migrate it." >&2
-      rm -rf "$ALEMBIC_SCRATCH"
+      _rm_alembic_scratch
       exit 1
     }
     SHORT_SHA="$(git -C "$REPO" rev-parse --short "$SHA" 2>/dev/null)" || SHORT_SHA="$SHA"
@@ -1453,7 +1710,7 @@ PENDING_FILES_EOF
     # ran — this call never re-probes.
     if ! _run_as_db_owner "$SQLITE_BIN" "$MIG_DB_PATH" ".backup '$BACKUP_DEST'"; then
       echo "install-library: REFUSING to install $SHA — could not back up $MIG_DB_PATH to $BACKUP_DEST" >&2
-      rm -rf "$ALEMBIC_SCRATCH"
+      _rm_alembic_scratch
       exit 1
     fi
     # `sqlite3 -readonly` cannot open a WAL backup without a live writer; the
@@ -1464,7 +1721,7 @@ PENDING_FILES_EOF
     BACKUP_CHECK="$(_run_as_db_owner "$SQLITE_BIN" "file:$BACKUP_DEST?immutable=1" 'pragma quick_check' 2>&1)" || true
     if [ "$BACKUP_CHECK" != "ok" ]; then
       echo "install-library: REFUSING to install $SHA — the backup at $BACKUP_DEST failed its own integrity check: $BACKUP_CHECK" >&2
-      rm -rf "$ALEMBIC_SCRATCH"
+      _rm_alembic_scratch
       exit 1
     fi
     say "Backup verified ok — running alembic upgrade head from $REPO"
@@ -1472,32 +1729,33 @@ PENDING_FILES_EOF
     # versions still holds the CURRENTLY deployed revisions until the
     # install below extracts the new tree, so `upgrade head` run there
     # would resolve against the old graph. python -m alembic, never the
-    # `alembic` console script, so this runs under the same interpreter
-    # $REPO's own venv was built with. Run as $DB_OWNER, through a `sh -c`
-    # that takes $REPO, $MIG_DB_PATH and the interpreter as its own
-    # positional parameters rather than interpolated into the script text —
-    # the same reason _DB_READ_PY above takes the db path as argv rather
-    # than string-formatting it in: this process's own LIBRARY_DB is set
-    # inside that inner shell, never on _run_as_db_owner's own environment,
-    # because sudo resets the environment for the account it switches to
-    # regardless of what this process's own environment holds.
+    # `alembic` console script, so this runs under the scratch interpreter
+    # $ALEMBIC_VENV was just built with, rather than $REPO's own unmanaged
+    # .venv (CQ-287). Run as $DB_OWNER, through a `sh -c` that takes $REPO,
+    # $MIG_DB_PATH and the interpreter as its own positional parameters
+    # rather than interpolated into the script text — the same reason
+    # _DB_READ_PY above takes the db path as argv rather than string-
+    # formatting it in: this process's own LIBRARY_DB is set inside that
+    # inner shell, never on _run_as_db_owner's own environment, because sudo
+    # resets the environment for the account it switches to regardless of
+    # what this process's own environment holds.
     if ! _run_as_db_owner sh -c 'cd "$1" && LIBRARY_DB="$2" "$3" -m alembic upgrade head' sh \
-        "$REPO" "$MIG_DB_PATH" "$REPO/.venv/bin/python"; then
+        "$REPO" "$MIG_DB_PATH" "$ALEMBIC_VENV/bin/python"; then
       echo "install-library: REFUSING to install $SHA — alembic upgrade head failed. The vault's pre-migration backup is kept at:" >&2
       echo "    $BACKUP_DEST" >&2
-      rm -rf "$ALEMBIC_SCRATCH"
+      _rm_alembic_scratch
       exit 1
     fi
     _read_migration_state_live "$MIG_DB_PATH"
     if [ "$MIG_STATE" != "matching" ]; then
       echo "install-library: REFUSING to install $SHA — after alembic upgrade head, the vault reads '$MIG_STATE' ($MIG_DB_REV), not the tree's head (${ALEMBIC_HEAD:-unknown}). The vault's pre-migration backup is kept at:" >&2
       echo "    $BACKUP_DEST" >&2
-      rm -rf "$ALEMBIC_SCRATCH"
+      _rm_alembic_scratch
       exit 1
     fi
     say "Migrated: the vault is now at $MIG_DB_REV"
   fi
-  rm -rf "$ALEMBIC_SCRATCH"
+  _rm_alembic_scratch
 
   if [ "$MIG_STATE" != "matching" ] && [ "$ALLOW_SCHEMA_BEHIND" -ne 1 ]; then
     echo "install-library: REFUSING to install $SHA — the vault's schema state is not confirmed safe." >&2
@@ -1525,7 +1783,8 @@ PENDING_FILES_EOF
     if [ -n "$MIG_DB_PATH" ]; then
       echo "  back up the vault, then apply the pending migration(s):" >&2
       echo "    sqlite3 $MIG_DB_PATH \".backup '$MIG_DB_PATH.pre-deploy-\$(date -u +%Y%m%dT%H%M%SZ)'\"" >&2
-      echo "    LIBRARY_DB=$MIG_DB_PATH $REPO/.venv/bin/python -m alembic upgrade head" >&2
+      echo "    venv=\$(mktemp -d) && $PYTHON_BIN -m venv \$venv/venv && git -C $REPO show $SHA:requirements.lock > \$venv/requirements.lock && \$venv/venv/bin/pip install --require-hashes --only-binary :all: -r \$venv/requirements.lock" >&2
+      echo "    LIBRARY_DB=$MIG_DB_PATH \$venv/venv/bin/python -m alembic upgrade head" >&2
     fi
     echo "  pass --allow-schema-behind to install anyway." >&2
     exit 1
@@ -1534,45 +1793,6 @@ PENDING_FILES_EOF
     warn "installing with the vault's schema state as '$MIG_STATE' — --allow-schema-behind was given"
   fi
 fi
-
-# --- find a real interpreter, never one a poisoned PATH could hand back ----
-# A checkout's own .venv/bin can sit ahead of the system paths on PATH (true
-# of the shell that built this script), so `command -v python3.11` is tried
-# LAST, after the well-known absolute locations, and only as a fallback.
-#
-# --python=<path> skips this search entirely and takes the given interpreter
-# on faith to BUILD the venv with — it does not touch the trust guard below.
-# The staged build still has to pass the deployed serve.sh's own ownership
-# walk via `--check` before the swap (rule 4), same as every other install,
-# so an untrusted --python cannot reach a live swap; it can only fail its own
-# staged build's preflight. Every production invocation omits this and gets
-# the exact same hardcoded-path search as before.
-if [ -n "$PYTHON_OVERRIDE" ]; then
-  [ -x "$PYTHON_OVERRIDE" ] || {
-    echo "install-library: --python=$PYTHON_OVERRIDE is not an executable file" >&2
-    exit 1
-  }
-  PYTHON_BIN="$PYTHON_OVERRIDE"
-else
-  PYTHON_BIN=""
-  for cand in \
-      /opt/homebrew/bin/python3.11 \
-      /usr/local/bin/python3.11 \
-      /usr/bin/python3.11
-  do
-    if [ -x "$cand" ]; then PYTHON_BIN="$cand"; break; fi
-  done
-  if [ -z "$PYTHON_BIN" ]; then
-    PYTHON_BIN="$(command -v python3.11 2>/dev/null || true)"
-  fi
-  [ -n "$PYTHON_BIN" ] || {
-    echo "install-library: python3.11 not found (checked /opt/homebrew/bin," >&2
-    echo "  /usr/local/bin, /usr/bin, and PATH)" >&2
-    exit 1
-  }
-fi
-
-say "Installing the Library from $REF ($SHA) in $REPO, using $PYTHON_BIN"
 
 # --- decide, BEFORE anything else, whether this install will change what's
 # live — reading only `git show`, never the working tree, same as rule 1.
@@ -1987,39 +2207,15 @@ mkdir -p "$STAGE"
 git -C "$REPO" archive "$SHA" | tar -x -C "$STAGE"
 chmod +x "$STAGE/serve.sh"
 
-# --- keep pip's own cache out of $HOME --------------------------------------
-# pip writes its wheel/HTTP cache to $HOME/.cache by default on every
-# invocation, whether or not anything ends up installed — including the
-# internal pip run `python -m venv` shells out to via ensurepip to seed the
-# new venv, before requirements.lock is ever read. The install below takes
-# wheels only, so no source build runs and no cargo toolchain cache is
-# created. pip reads $HOME from the environment, so its cache would
-# otherwise land inside whatever $HOME this script is running under — never
-# acceptable (rule 3's
-# principle, that nothing outside the deploy area and LaunchAgents gets
-# written under $HOME, extends to this). Everything from here through the
-# pip install below is confined to a scratch directory inside the staging
-# area and removed once the install finishes; a failed install already
-# discards the whole $STAGE, taking any partial cache with it. XDG_CACHE_HOME
-# is set too as a catch-all for any other tool a future dependency might pull
-# in that falls back to it.
-BUILD_CACHE="$STAGE/.build-cache"
-mkdir -p "$BUILD_CACHE"
-export PIP_CACHE_DIR="$BUILD_CACHE/pip"
-export XDG_CACHE_HOME="$BUILD_CACHE/xdg"
-
-say "Building pinned interpreter ($PYTHON_BIN -m venv)"
-"$PYTHON_BIN" -m venv "$STAGE/.venv"
 # --only-binary :all: as well as --require-hashes: when the wheel's hash is
 # not in the lock, pip falls back to the sdist whose hash is, and builds it
 # with setuptools fetched from the index with no hash checked at all. Seen
 # on 2026-10-23 with alembic's wheel hash altered: the install succeeded
-# from the sdist.
-"$STAGE/.venv/bin/pip" install --quiet --disable-pip-version-check \
-    --require-hashes --only-binary :all: \
-    -r "$STAGE/requirements.lock"
-rm -rf "$BUILD_CACHE"
-unset PIP_CACHE_DIR XDG_CACHE_HOME
+# from the sdist. pip's own cache confinement (never $HOME) is
+# _build_locked_venv's own concern; a failed install here discards the
+# whole $STAGE, taking any partial cache with it regardless.
+say "Building pinned interpreter ($PYTHON_BIN -m venv)"
+_build_locked_venv "$STAGE/.venv" "$STAGE/requirements.lock"
 
 # --- rewrite the staged console scripts' shebangs for where they end up ----
 # pip writes each console script (pip itself, and one per entry point any

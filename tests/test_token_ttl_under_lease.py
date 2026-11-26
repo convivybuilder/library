@@ -81,13 +81,14 @@ def client(tmp_path, monkeypatch, vector_index, ledger_tables):
         CREATE TABLE call_slips (
             id TEXT PRIMARY KEY, item_id TEXT, product TEXT,
             claim_owner_label TEXT, issued_at TEXT, expires_at TEXT,
-            redeemed_at TEXT, grant_json TEXT, crew TEXT);
+            redeemed_at TEXT, grant_json TEXT, crew TEXT, entity TEXT);
         CREATE TABLE library_cards (
             id TEXT PRIMARY KEY, actor TEXT, product TEXT, item_id TEXT,
             slip_id TEXT UNIQUE, protocol_version INTEGER, state TEXT,
             issued_at TEXT, revoked_at TEXT, secret_sha256 TEXT UNIQUE,
             bound_machine TEXT, crew TEXT, profile TEXT,
-            revoked_cause TEXT, revoked_by TEXT, revocation_detail TEXT);
+            revoked_cause TEXT, revoked_by TEXT, revocation_detail TEXT,
+            entity TEXT);
         CREATE TABLE machine_certificates (
             id INTEGER PRIMARY KEY,
             machine TEXT NOT NULL,
