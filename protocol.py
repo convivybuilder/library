@@ -32,10 +32,10 @@ CURRENT = SUPPORTED[-1]
 # The highest minor each major version in `SUPPORTED` serves, keyed by that
 # major version. A minor adds request parameters that change which rows an
 # existing route returns; it never changes the answer to a request that does
-# not use them (contract §1). `MINOR[1] = 4` means this build serves `1.4` —
+# not use them (contract §1). `MINOR[1] = 5` means this build serves `1.5` —
 # a bare `1` is always `1.0`, since a client that never asks for a minor
 # feature must see exactly what it always has.
-MINOR = {1: 4}
+MINOR = {1: 5}
 
 
 def negotiate(raw: str | None) -> tuple[int | None, int | None, dict | None]:

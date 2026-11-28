@@ -493,13 +493,21 @@ def test_negotiate_accepts_1_4():
     assert (version, minor, err) == (1, 4, None)
 
 
-def test_1_5_is_refused_naming_what_this_build_serves():
+def test_negotiate_accepts_1_5():
+    """Library-Protocol 1.5 (the policy record's extra read directories,
+    issue_01M8CHFBYSAKS1VCXMG600EBF7) widened `MINOR[1]` from 4 to 5, so
+    this is now served rather than refused."""
     version, minor, err = protocol.negotiate("1.5")
+    assert (version, minor, err) == (1, 5, None)
+
+
+def test_1_6_is_refused_naming_what_this_build_serves():
+    version, minor, err = protocol.negotiate("1.6")
     assert version is None
     assert minor is None
-    assert "1.5" in err["error"]
+    assert "1.6" in err["error"]
     assert err["supported"] == [1]
-    assert err["minor"] == {"1": 4}
+    assert err["minor"] == {"1": 5}
 
 
 def test_1_2_header_is_accepted_over_the_app(env):
@@ -508,18 +516,18 @@ def test_1_2_header_is_accepted_over_the_app(env):
     assert r.status_code == 200
 
 
-def test_1_5_header_is_refused_over_the_app(env):
+def test_1_6_header_is_refused_over_the_app(env):
     client = TestClient(libapp.app)
-    r = client.get("/signals", headers=_h("1.5"))
+    r = client.get("/signals", headers=_h("1.6"))
     assert r.status_code == 400
-    assert "1.5" in r.json()["error"]
+    assert "1.6" in r.json()["error"]
 
 
 def test_health_reports_protocol_minor():
     client = TestClient(libapp.app)
     r = client.get("/health")
     assert r.status_code == 200
-    assert r.json()["protocol"]["minor"] == {"1": 4}
+    assert r.json()["protocol"]["minor"] == {"1": 5}
     assert r.json()["protocol"]["current"] == 1
     assert r.json()["protocol"]["supported"] == [1]
 

@@ -1863,6 +1863,22 @@ POLICY_EXFIL_BUILTINS = frozenset({"WebFetch", "RemoteTrigger", "DesignSync"})
 
 TOOL_POLICY_MATCH_COLUMNS = ("agent", "crew", "model", "target")
 
+# `policy_read_dirs` (issue_01M8CHFBYSAKS1VCXMG600EBF7, Library-Protocol
+# 1.5): the extra read directories agentctl's run setup grants a dispatched
+# worker, keyed by agent and crew alone — the read need belongs to that
+# combination, not to which model it happens to be dispatched with, unlike
+# `tool_policy`'s four-part key. A generous bound rather than `MAX_IDENT`'s
+# short-slug size, since this field holds a real filesystem path.
+MAX_READ_DIR_PATH = 1024
+
+# What an add and a removal record in `tool_policy_events.decision`, beside
+# `POLICY_DECISIONS` and `POLICY_REMOVED` — never a value either of those
+# holds. The history of a read-directory grant rides on the same events
+# table as a tool-policy grant, so `policy_version()`'s one `MAX(id)` moves
+# on either kind of change, and the full history of both lives in one place.
+READ_DIR_ADDED = "read_dir_added"
+READ_DIR_REMOVED = "read_dir_removed"
+
 # **THE BOUND ON HOW MANY PERMISSION ROWS ONE `POST /black-box/registrations`
 # CALL MAY WRITE** (issue_01M19QQNTWD4RD9MSZZRKHYM7N). `connect_rw()`
 # serialises every write in the Library through one SQLite writer on a
@@ -2587,6 +2603,141 @@ def list_policy(filters: dict, limit: int, offset: int) -> tuple[list[dict], int
             "SELECT agent, crew, model, target, decision, created_by, "
             "created_at, updated_by, updated_at FROM tool_policy "
             f"WHERE 1 = 1{where} ORDER BY agent, crew, model, target "
+            "LIMIT ? OFFSET ?", [*params, limit, offset]).fetchall()
+        return [dict(r) for r in rows], total
+    finally:
+        conn.close()
+
+
+def read_dir_path_error(path) -> str | None:
+    """`None` when `path` is an acceptable extra read directory, else a
+    message naming the rule it fails. Shared by the write route and the
+    removal route so the two cannot drift about what they accept.
+
+    Absolute, bounded, free of a control character, and equal to its own
+    `os.path.normpath` — which is what rules out `..`, a doubled `/` and a
+    trailing slash in one comparison rather than three. `/` itself and
+    anything with fewer than three components (`/Users`, `/Users/<name>`,
+    `/home/<name>`, `/root` and the like) are refused by name on top of
+    that, since normalizing neither of those catches a whole home directory
+    or the filesystem root being handed to a dispatched worker.
+    """
+    if not isinstance(path, str):
+        return "path must be a string"
+    if not path:
+        return "path must not be empty"
+    if len(path) > MAX_READ_DIR_PATH:
+        return f"path is longer than {MAX_READ_DIR_PATH} characters"
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in path):
+        return "path must not contain a control character"
+    if not os.path.isabs(path):
+        return "path must be absolute"
+    if path != os.path.normpath(path):
+        return ("path must be its own normalized form: no '..', no "
+                "doubled '/' and no trailing slash")
+    if path == "/":
+        return "path must not be '/'"
+    if len([p for p in path.split("/") if p]) < 3:
+        return ("path must have at least three components — a home "
+                "directory or the filesystem root is refused")
+    return None
+
+
+def add_read_dir(agent: str, crew: str, path: str, actor: str) -> dict:
+    """Grant (agent, crew) an extra read directory, idempotently on the
+    unique (agent, crew, path) key. Returns the stored row.
+
+    **No event for an add that changes nothing** — the same shape a no-op
+    `PUT /policy` write does NOT have (that route always overwrites and
+    always records), chosen here instead because this table has no
+    `decision` to overwrite: a second add of the same path is a repeat of
+    the same fact, not a revision of it, so there is nothing for a second
+    event to describe.
+    """
+    conn = connect_rw()
+    try:
+        now_iso = _dt.datetime.now(_dt.timezone.utc).replace(
+            tzinfo=None).isoformat(" ")
+        existing = conn.execute(
+            "SELECT * FROM policy_read_dirs WHERE agent = ? AND crew = ? "
+            "AND path = ?", (agent, crew, path)).fetchone()
+        if existing is not None:
+            return dict(existing)
+        conn.execute(
+            "INSERT INTO policy_read_dirs "
+            "(agent, crew, path, created_by, created_at) "
+            "VALUES (?,?,?,?,?)",
+            (agent, crew, path, actor, now_iso))
+        conn.execute(
+            "INSERT INTO tool_policy_events "
+            "(actor, agent, crew, model, target, decision, at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (actor, agent, crew, "", path, READ_DIR_ADDED, now_iso))
+        conn.commit()
+        stored = conn.execute(
+            "SELECT * FROM policy_read_dirs WHERE agent = ? AND crew = ? "
+            "AND path = ?", (agent, crew, path)).fetchone()
+        return dict(stored)
+    finally:
+        conn.close()
+
+
+def remove_read_dir(agent: str, crew: str, path: str, actor: str) -> dict | None:
+    """Revoke one (agent, crew, path) read-directory grant, returning the
+    removed row, or `None` when no row is on file. The event is written in
+    the same transaction as the delete, matching `remove_policy`."""
+    conn = connect_rw()
+    try:
+        now_iso = _dt.datetime.now(_dt.timezone.utc).replace(
+            tzinfo=None).isoformat(" ")
+        row = conn.execute(
+            "SELECT * FROM policy_read_dirs WHERE agent = ? AND crew = ? "
+            "AND path = ?", (agent, crew, path)).fetchone()
+        if row is None:
+            return None
+        conn.execute(
+            "DELETE FROM policy_read_dirs WHERE agent = ? AND crew = ? "
+            "AND path = ?", (agent, crew, path))
+        conn.execute(
+            "INSERT INTO tool_policy_events "
+            "(actor, agent, crew, model, target, decision, at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (actor, agent, crew, "", path, READ_DIR_REMOVED, now_iso))
+        conn.commit()
+        return dict(row)
+    finally:
+        conn.close()
+
+
+def resolve_read_dirs(agent: str, crew: str) -> list[str]:
+    """Every extra read directory on file for one (agent, crew) pair,
+    sorted, empty when there are none."""
+    conn = connect()
+    try:
+        rows = conn.execute(
+            "SELECT path FROM policy_read_dirs WHERE agent = ? AND crew = ? "
+            "ORDER BY path", (agent, crew)).fetchall()
+        return [row["path"] for row in rows]
+    finally:
+        conn.close()
+
+
+def list_read_dirs(filters: dict, limit: int, offset: int) -> tuple[list[dict], int]:
+    """Every read-directory row, optionally narrowed by exact match on
+    `agent` and/or `crew`, ordered by that key, with the total — the same
+    shape `list_policy` gives for `tool_policy`. `filters` keys are always
+    `agent` and/or `crew`, chosen by the route, so only values reach the
+    query as parameters."""
+    where = "".join(f" AND {field} = ?" for field in filters)
+    params = list(filters.values())
+    conn = connect()
+    try:
+        total = conn.execute(
+            f"SELECT COUNT(*) FROM policy_read_dirs WHERE 1 = 1{where}",
+            params).fetchone()[0]
+        rows = conn.execute(
+            "SELECT agent, crew, path, created_by, created_at FROM "
+            f"policy_read_dirs WHERE 1 = 1{where} ORDER BY agent, crew, path "
             "LIMIT ? OFFSET ?", [*params, limit, offset]).fetchall()
         return [dict(r) for r in rows], total
     finally:

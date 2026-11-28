@@ -19214,6 +19214,13 @@ async def resolve_policy(request: Request):
     computes one target's answer as `explicit.get(target)`, falling back to
     `"deny"` when `target` is in either class and to `default` otherwise — one
     lookup here standing in for however many targets the caller needs to check.
+
+    **From Library-Protocol 1.5, also `extra_read_dirs`** (issue_
+    01M8CHFBYSAKS1VCXMG600EBF7, CQ·289): the sorted list of extra read
+    directories `agentctl`'s run setup grants this (agent, crew)
+    combination, empty when there are none. Below 1.5 the answer is
+    byte-for-byte what it is today — no such key, which reads as no extra
+    directories to a client that has not asked for the minor that adds it.
     """
     ident, err = _identify(request)
     if err:
@@ -19240,9 +19247,16 @@ async def resolve_policy(request: Request):
         if len(value) > store.MAX_POLICY_FIELD:
             return refusals.refuse(
                 400, f"{name} is longer than {store.MAX_POLICY_FIELD} characters")
-    explicit, version = await run_in_threadpool(
-        lambda: (store.resolve_policy(agent, crew, model), store.policy_version()))
-    return {
+    if request.state.protocol_minor >= 5:
+        explicit, read_dirs, version = await run_in_threadpool(
+            lambda: (store.resolve_policy(agent, crew, model),
+                     store.resolve_read_dirs(agent, crew),
+                     store.policy_version()))
+    else:
+        explicit, version = await run_in_threadpool(
+            lambda: (store.resolve_policy(agent, crew, model), store.policy_version()))
+        read_dirs = None
+    body = {
         "agent": agent, "crew": crew, "model": model,
         "explicit": explicit,
         "connector_servers": sorted(store.POLICY_CONNECTOR_SERVERS),
@@ -19250,6 +19264,13 @@ async def resolve_policy(request: Request):
         "default": store.POLICY_ALLOW,
         "version": version,
     }
+    # ADDED ONLY FROM 1.5, NOT MERGED IN AT EVERY MINOR — a caller pinned
+    # below 1.5 sees byte-for-byte what it always has (CQ·289, contract
+    # §1): no `extra_read_dirs` key, which reads as no extra directories
+    # rather than a field it has to learn to ignore.
+    if read_dirs is not None:
+        body["extra_read_dirs"] = read_dirs
+    return body
 
 
 def _policy_key(payload: dict) -> tuple[dict | None, JSONResponse | None]:
@@ -19475,6 +19496,191 @@ async def list_policy(request: Request):
         filters[field] = value
     (rows, total), version = await run_in_threadpool(
         lambda: (store.list_policy(filters, limit, offset), store.policy_version()))
+    return {"rows": rows, "count": len(rows), "total": total, "offset": offset,
+            "truncated": offset + len(rows) < total, "version": version}
+
+
+# --- extra read directories (issue_01M8CHFBYSAKS1VCXMG600EBF7, CQ·289) ------
+#
+# **THE SOURCE `agentctl` HAD NONE OF**, for a dispatched worker's extra read
+# directories (`run_sandbox.read_allowlist`'s `extra_read_dirs`) beyond a
+# declared sibling repository. EA's captioner is refused reads of its own
+# photos under a directory outside its working directories for exactly this
+# reason. This is that source, keyed by (agent, crew) alone — the read need
+# belongs to the combination doing the work, not to which model it happens
+# to be dispatched with.
+#
+# **The same three-part write gate as `PUT /policy`**: `policy.write`,
+# the unconditional `approved_client` refusal, and `attested_human` for the
+# recorded actor. Granting a worker a filesystem read is exactly the kind of
+# access grant that gate exists for.
+#
+# **New at Library-Protocol 1.5**, matching `/registry/crews/{slug}/
+# reference_scope`'s own minor gate (`_reference_scope_minor_gate`): a
+# caller negotiated below 1.5 gets the same 400 shape rather than reaching a
+# route that did not exist at the version it asked for.
+
+
+def _read_dirs_minor_gate(request: Request) -> JSONResponse | None:
+    """400 when this request negotiated below minor 5 — every
+    `/policy/read-dirs` route is new at Library-Protocol 1.5."""
+    if request.state.protocol_minor < 5:
+        return refusals.refuse(
+            400, "this route is served at Library-Protocol: 1.5",
+            hint="served at Library-Protocol: 1.5")
+    return None
+
+
+def _read_dir_key(payload: dict) -> tuple[dict | None, JSONResponse | None]:
+    """The (agent, crew, path) combination a read-directory write or
+    removal names, `agent` and `crew` stripped and bounded the same way
+    `_policy_key` strips `tool_policy`'s fields, `path` validated by
+    `store.read_dir_path_error`. Shared by `PUT` and `DELETE
+    /policy/read-dirs` so the two cannot disagree about which row a body
+    names."""
+    stripped = {}
+    for field in ("agent", "crew"):
+        value = payload.get(field)
+        if not isinstance(value, str):
+            return None, refusals.refuse(400, f"{field} is required")
+        value = value.strip()
+        if not value:
+            return None, refusals.refuse(400, f"{field} is required")
+        if len(value) > store.MAX_POLICY_FIELD:
+            return None, refusals.refuse(
+                400, f"{field} is longer than {store.MAX_POLICY_FIELD} "
+                     f"characters")
+        stripped[field] = value
+    path = payload.get("path")
+    path_err = store.read_dir_path_error(path)
+    if path_err:
+        return None, refusals.refuse(400, path_err)
+    stripped["path"] = path
+    return stripped, None
+
+
+@app.put("/policy/read-dirs")
+async def write_read_dir(request: Request):
+    """Grant one (agent, crew) combination an extra read directory.
+    Orient-only-write, idempotent on the unique (agent, crew, path) key.
+
+    **The same gate as `PUT /policy`**: `policy.write`, the unconditional
+    `approved_client` refusal, and `attested_human` for the recorded actor.
+    """
+    ident, err = _identify(request)
+    if err:
+        return err
+    if not identity.authorized(ident, "policy.write"):
+        return refusals.forbidden("policy.write")
+    if ident.kind != "approved_client":
+        return refusals.forbidden("policy.write")
+    if (err := _read_dirs_minor_gate(request)):
+        return err
+    try:
+        payload = await request.json()
+    except (ValueError, TypeError):
+        return refusals.refuse(400, "body must be a JSON object")
+    if not isinstance(payload, dict):
+        return refusals.refuse(400, "body must be a JSON object")
+    human, attest_err = identity.attested_human(ident, payload)
+    if attest_err:
+        return refusals.refuse(403, attest_err["error"])
+    key, err = _read_dir_key(payload)
+    if err:
+        return err
+    try:
+        stored = await run_in_threadpool(
+            store.add_read_dir, key["agent"], key["crew"], key["path"], human)
+    except store.WritesDisabled as e:
+        return refusals.refuse(503, "the Library is not the write path yet",
+                               hint=str(e))
+    version = await run_in_threadpool(store.policy_version)
+    return {
+        "agent": stored["agent"], "crew": stored["crew"],
+        "path": stored["path"], "created_by": stored["created_by"],
+        "created_at": stored["created_at"], "acting_human": human,
+        "attested_by": ident.actor, "version": version,
+    }
+
+
+@app.delete("/policy/read-dirs")
+async def remove_read_dir(request: Request):
+    """Revoke one (agent, crew) combination's extra read directory. 404
+    when no row is on file. The same gate as the write, and the body names
+    the row exactly as a write does, through `_read_dir_key`."""
+    ident, err = _identify(request)
+    if err:
+        return err
+    if not identity.authorized(ident, "policy.write"):
+        return refusals.forbidden("policy.write")
+    if ident.kind != "approved_client":
+        return refusals.forbidden("policy.write")
+    if (err := _read_dirs_minor_gate(request)):
+        return err
+    try:
+        payload = await request.json()
+    except (ValueError, TypeError):
+        return refusals.refuse(400, "body must be a JSON object")
+    if not isinstance(payload, dict):
+        return refusals.refuse(400, "body must be a JSON object")
+    human, attest_err = identity.attested_human(ident, payload)
+    if attest_err:
+        return refusals.refuse(403, attest_err["error"])
+    key, err = _read_dir_key(payload)
+    if err:
+        return err
+    try:
+        removed = await run_in_threadpool(
+            store.remove_read_dir, key["agent"], key["crew"], key["path"], human)
+    except store.WritesDisabled as e:
+        return refusals.refuse(503, "the Library is not the write path yet",
+                               hint=str(e))
+    if removed is None:
+        return refusals.refuse(
+            404, "no read-directory row is on file for this combination")
+    version = await run_in_threadpool(store.policy_version)
+    return {
+        "agent": removed["agent"], "crew": removed["crew"],
+        "path": removed["path"], "acting_human": human,
+        "attested_by": ident.actor, "version": version,
+    }
+
+
+@app.get("/policy/read-dirs")
+async def list_read_dirs(request: Request):
+    """Every read-directory row, narrowed by exact match on `agent` and/or
+    `crew`, paged — the same shape `GET /policy` gives for `tool_policy`.
+
+    **Gated like a write, matching `GET /policy`**: these rows name every
+    agent a crew has been granted a filesystem read for, the same
+    administrative surface `GET /policy` already restricts to
+    `approved_client`."""
+    ident, err = _identify(request)
+    if err:
+        return err
+    if not identity.authorized(ident, "policy.write"):
+        return refusals.forbidden("policy.write")
+    if ident.kind != "approved_client":
+        return refusals.forbidden("policy.write")
+    if (err := _read_dirs_minor_gate(request)):
+        return err
+    if (err := _reject_unknown_params(
+            request, {"agent", "crew", "limit", "offset"})):
+        return err
+    limit, offset, err = _page(request)
+    if err:
+        return err
+    filters = {}
+    for field in ("agent", "crew"):
+        value = (request.query_params.get(field) or "").strip()
+        if not value:
+            continue
+        if len(value) > store.MAX_POLICY_FIELD:
+            return refusals.refuse(
+                400, f"{field} is longer than {store.MAX_POLICY_FIELD} characters")
+        filters[field] = value
+    (rows, total), version = await run_in_threadpool(
+        lambda: (store.list_read_dirs(filters, limit, offset), store.policy_version()))
     return {"rows": rows, "count": len(rows), "total": total, "offset": offset,
             "truncated": offset + len(rows) < total, "version": version}
 

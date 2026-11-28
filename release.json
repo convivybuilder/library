@@ -1,8 +1,8 @@
 {
-  "version": "0.8.0",
-  "built_at": "2026-11-26T23:37:34Z",
+  "version": "0.8.1",
+  "built_at": "2026-11-28T22:18:35Z",
   "repositories": {
-    "library": "c07be8b7e0d4f675531ee233097c31f36361b471"
+    "library": "0fcc3b86a1f6dfb336f0727ec6c610c4aa12ff94"
   },
   "files": {
     ".github/workflows/ci.yml": "76f0f3f1ca20d45bdb60c37142a27a759da737fc28423659daab76927e229f12",
@@ -38,6 +38,7 @@
     "alembic/versions/76bfd9912739_people_and_their_product_grants.py": "d94e8457b46256511f0e15bdc56edb18bda4c41505740426b3a50ba547cb7175",
     "alembic/versions/7a387c788a65_library_cards_carry_a_secret_a_machine_.py": "55437780873ab4df2e90c513d721ae5b31d9b4c54873d3ddfbcca9097b3af8f4",
     "alembic/versions/7a43066dc44d_signing_certificates_the_registry_a_.py": "41f1fd59a434c5f7a6604146b8e971f8b8d1dd456cedbf0462aa277c2da155d0",
+    "alembic/versions/7c2a9ea77478_policy_read_dirs.py": "4468d170c856bb2af94766ef79000eb958be083a163a6e848ad50880859cf699",
     "alembic/versions/7f3b2c9a1d4e_crew_reference_scopes_and_history.py": "18e5a7a15283eeec5a004d8e0d908f9bba37611dbf111bfccd726bdbabb28889",
     "alembic/versions/80ab55fe0dba_a_lane_on_every_ledger_entry_accepted_.py": "8555c068e1c31edb3df060e00a0c3dd6788874c9a895192e74478bbe10bd1e89",
     "alembic/versions/8d88e5026d39_corrections_queues_one_row_per_product.py": "b362d35b5fc0f9b2f9cdc49cd1e8722aed0eb29c48e113706c19c45b26c6030d",
@@ -75,7 +76,7 @@
     "alembic/versions/f8c1f89ef65c_a_per_run_cap_on_a_project_s_ledger.py": "512a2b1952533925eaeb7fa431194ee61349297812a71274d186c43684c172f3",
     "alembic/versions/fc50f714c340_person_product_removals.py": "2d79d357dfdeb469f06b2e016a0a7508f9ed740f58c09f7f7b6269ef47aaa391",
     "alembic.ini": "d74bb425bc83a089102a1767951e20e96869182709664f314a55581bba10d665",
-    "app.py": "cf7a6ba51357e6a63fa7df6452dbf7fddc77249d9094080dfb15538b5bb525f6",
+    "app.py": "566ec1c5aaded74f8ba3f7f6189738965af78c7452c80e04760ce49255248bf0",
     "backfill_common.py": "a87e7ac3e0517d7c0681d2fa1b3b3054b4e16da8586d74bff4962023349e139f",
     "backfill_model_resolution_product.py": "ab606faa852f512046de8eb6020dfe7f0c0db61b69ad2bb6fd780c8256b3ef7e",
     "backfill_pr_state_product.py": "5ce981532e2e010f5f3a77d45e6ce296067763a29e9e9e3708d6c6c105c8cfe0",
@@ -134,7 +135,7 @@
     "profile_sync.py": "39db4b086bd5ee9a2ff8f261503c2c9547d4e95a366641f9f1f4cd783baf95f6",
     "project_registry.py": "7ae2a1b5dcdc6c57e45619c0429a295a1022df8330aea6b305d847827da9a4f1",
     "projects.py": "f4a34849447846925a71a0c17db4e56f029894d34a0c85393090b4877ccdefae",
-    "protocol.py": "16d79b559e29e7a1de67afd6ec57cf897efff2d35be5342c4b355fad41723dde",
+    "protocol.py": "638350402c9dad1570e909442b4b425cc83e82761bbacb747210db70196d7cbf",
     "pytest.ini": "9f52969b0c02480c7b5272bd1f2cee65c64ca17ca63df4c33020066352c4dc31",
     "reduce_vector_index.py": "16a212df3679704faafa701522c395ae66ccacb8169a33c6cc2b61728047fcac",
     "reference.py": "fd129a6dadf843d7e68cda90f65fa9659fee2cf0b790761fef6eda364db2050e",
@@ -185,7 +186,7 @@
     "signing_registry.py": "e39cb83c52af8edc1b0289604fefa2a8580d11cb03e39d4c794ef92a88f5341c",
     "split_vectors.py": "cd1f955eb5f2cf1afb06b1192fd3f82c38963af00004111d5b32daff154a2514",
     "storage_report.py": "1f6472139333ecdba6ae6a253446cb9f20d9b17e3992b893327dd4af7259f47d",
-    "store.py": "f8c01d90e691b408090203b9ea71df526e2b54ad4335631ae444a2d9f183393d",
+    "store.py": "66e92fc9ca483fe58df5862c429152f075a553c54383069078a519379ab9afdb",
     "store_files.py": "8b46f3f93a31e10d1600e01ae1333128d33aff1561a4ba7173a06882641ab7d1",
     "store_owner.py": "f9b7ec3520e84dd6e47aa48cdf3a5c767ad32b32a6206faa0d8b697b542abddb",
     "tests/black_box_tables.py": "f7ff370da7e06977bba0ebde62de3bc1e0a5ac4f4ef94814704a0194c4638cb1",
@@ -199,7 +200,7 @@
     "tests/test_agent_roster_reload.py": "03da52d382cec256b8b8016d554ae97fed96fca9d40407b731351af18457260f",
     "tests/test_alembic_baseline.py": "270ce083f37dbd2045c6533aa9c9e21e5af8eefe7ddf3039e68110ea0af03cb3",
     "tests/test_approve.py": "d49fef1e7fe2735368a4fbc042f7b01f4f027468a25b4824ff85e29f0dac59e5",
-    "tests/test_archived_signal_lists.py": "bec7477076a09b76dfe91c6acc453b4dc758d6a23be894fba255fcabc935d3c1",
+    "tests/test_archived_signal_lists.py": "8143e457505e930d466895c997c4ca5ad743979c4d1f05a1f770f2158c659662",
     "tests/test_archives_cold_tier_reads.py": "8ef08593ba35e947b159d50884979828dc24c8c506a199559df7a868ad1aaed4",
     "tests/test_archives_isolation.py": "a27f1b70f66bdba7821dd5c5995bac6ba6e4d257b7ec83a86da0ee61ad28ad5c",
     "tests/test_attested_capture.py": "036a050aeb36f0e391af406ab95328ca087f4f0767d21b3c5460bd3c27513119",
@@ -330,6 +331,7 @@
     "tests/test_person_signin_email_migration.py": "589bd32eb3c00e0c91c79121219ae4f11b49aa5ed33a069a63877fc0357acf1c",
     "tests/test_person_signin_email_route.py": "271038f99296ba4ad9e7cda88e2ffaf99c2247b6d79635e133ff0789c16eb829",
     "tests/test_person_signin_email_write.py": "73b4e07d3b46df879f2869b077b02a2af4371ccd6623562a44da7115d289400a",
+    "tests/test_policy_read_dirs.py": "9c83cea1a50ded2fd8eb85d8572900a6e734f306a020b9bfe9312cbb7fa92028",
     "tests/test_post_draft_privacy.py": "8dec2e5f033e5418326b1007c55b7561ed9829cc5e3eb16c21a5f9739eede3cf",
     "tests/test_prerequisites.py": "73997ccf89c8036868388bca35cebe7bc584144abf13e3fef4d385d0e85f71d0",
     "tests/test_profile_reload.py": "eec2349800c9768a3b3bf5b74866e86117ac480368570bf84f96d3712028fcca",
